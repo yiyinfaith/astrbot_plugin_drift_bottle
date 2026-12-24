@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+tests export-ignore
+assets export-ignore
+.gitattributes export-ignore

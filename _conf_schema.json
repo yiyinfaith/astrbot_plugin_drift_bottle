@@ -1,0 +1,32 @@
+{
+  "group_isolation": {
+    "type": "bool",
+    "description": "群隔离",
+    "hint": "关闭时所有群共享漂流瓶。打开后只能捡到本群扔的漂流瓶，所有私聊算作同一片海。随时可以切换，已有的漂流瓶不受影响。",
+    "default": false
+  },
+  "max_text_length": {
+    "type": "int",
+    "description": "文字长度上限",
+    "hint": "每个漂流瓶最多多少字。",
+    "default": 500
+  },
+  "max_images": {
+    "type": "int",
+    "description": "图片数量上限",
+    "hint": "每个漂流瓶最多多少张图片，填 0 不允许装图片。",
+    "default": 9
+  },
+  "max_file_size_mb": {
+    "type": "int",
+    "description": "单个文件大小上限（MB）",
+    "hint": "图片、视频、语音和其他文件都按这个上限。",
+    "default": 100
+  },
+  "max_storage_mb": {
+    "type": "int",
+    "description": "附件总空间上限（MB）",
+    "hint": "所有漂流瓶的附件加起来最多占用多少空间，满了以后只能扔文字。填 0 不限制。",
+    "default": 2048
+  }
+}

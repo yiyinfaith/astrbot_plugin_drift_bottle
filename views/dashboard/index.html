@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" href="data:," />
+    <title>漂流瓶</title>
+    <script>
+      (function () {
+        var param = new URLSearchParams(window.location.search).get("theme");
+        document.documentElement.dataset.theme = param === "dark" || param === "light"
+          ? param
+          : (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      })();
+    </script>
+    <link rel="stylesheet" href="./style.css?v=1.0.0" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="side-nav" aria-label="漂流瓶导航">
+        <div class="brand">
+          <div class="brand-orb" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <g transform="rotate(35 12 9)">
+                <path d="M10.2 1.5h3.6M10.6 1.5v3.2c0 1-2.4 1.8-2.4 4v5.1c0 .9.7 1.7 1.7 1.7h4.2c1 0 1.7-.8 1.7-1.7V8.7c0-2.2-2.4-3-2.4-4V1.5" />
+                <path d="M8.2 10.2h7.6" />
+              </g>
+              <path d="M2 20.5c1.7 0 1.7-1.3 3.3-1.3s1.7 1.3 3.4 1.3 1.6-1.3 3.3-1.3 1.7 1.3 3.3 1.3 1.7-1.3 3.4-1.3 1.6 1.3 3.3 1.3" />
+            </svg>
+          </div>
+          <div>
+            <p class="eyebrow">DRIFT BOTTLE</p>
+            <h1>漂流瓶</h1>
+          </div>
+        </div>
+        <nav id="nav" class="nav-list" aria-label="按状态查看">
+          <button type="button" data-status="" class="active" aria-current="page">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" /></svg>
+            <span class="nav-label">全部</span>
+            <span class="nav-count" data-count="total"></span>
+          </button>
+          <button type="button" data-status="floating">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 7c2 0 2-1.5 4-1.5S8 7 10 7s2-1.5 4-1.5S16 7 18 7s2-1.5 4-1.5M2 13c2 0 2-1.5 4-1.5S8 13 10 13s2-1.5 4-1.5 2 1.5 4 1.5 2-1.5 4-1.5M2 19c2 0 2-1.5 4-1.5S8 19 10 19s2-1.5 4-1.5 2 1.5 4 1.5 2-1.5 4-1.5" /></svg>
+            <span class="nav-label">还在漂</span>
+            <span class="nav-count" data-count="floating"></span>
+          </button>
+          <button type="button" data-status="picked">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" /><path d="M22 4 12 14.01l-3-3" /></svg>
+            <span class="nav-label">已捡走</span>
+            <span class="nav-count" data-count="picked"></span>
+          </button>
+        </nav>
+        <p id="sea-mode" class="side-foot muted"></p>
+      </aside>
+
+      <main class="workspace">
+        <header class="masthead">
+          <div class="section-heading">
+            <h2 id="page-title">全部漂流瓶</h2>
+            <p id="page-hint">每个瓶子的内容、去向和漂了多久</p>
+          </div>
+          <button id="refresh" class="btn tonal" type="button">刷新</button>
+        </header>
+
+        <section class="metrics" aria-label="漂流瓶概况">
+          <div class="metric"><span>还在漂</span><strong id="metric-floating">—</strong><small>等着被捡走</small></div>
+          <div class="metric"><span>已捡走</span><strong id="metric-picked">—</strong><small id="metric-rate">—</small></div>
+          <div class="metric"><span>平均多久被捡走</span><strong id="metric-average">—</strong><small>从扔出到被捡走</small></div>
+          <div class="metric"><span>附件占用</span><strong id="metric-size">—</strong><small id="metric-files">—</small></div>
+        </section>
+
+        <div class="layout">
+          <section class="panel list-panel" aria-label="漂流瓶列表">
+            <div class="toolbar">
+              <label class="search-field">
+                <span aria-hidden="true">⌕</span>
+                <input id="search" type="search" maxlength="100" placeholder="搜索内容、昵称、群、文件名或编号" aria-label="搜索漂流瓶" />
+              </label>
+              <div class="filter"><select id="scope" aria-label="按扔出的群筛选"></select></div>
+              <div class="filter">
+                <select id="sort" aria-label="排序">
+                  <option value="newest">最新扔出</option>
+                  <option value="oldest">最早扔出</option>
+                  <option value="picked">最近被捡走</option>
+                  <option value="longest">漂得最久</option>
+                </select>
+              </div>
+            </div>
+            <p id="list-count" class="list-label" aria-live="polite">正在读取…</p>
+            <div id="list" class="bottle-list"></div>
+            <div id="pager" class="pager hidden">
+              <button id="prev" class="row-action" type="button">上一页</button>
+              <span id="page-label" class="muted"></span>
+              <button id="next" class="row-action" type="button">下一页</button>
+            </div>
+          </section>
+          <article id="detail" class="panel detail-panel" aria-live="polite"></article>
+        </div>
+      </main>
+    </div>
+
+    <div id="confirm" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+      <div class="panel modal-panel">
+        <h3 id="confirm-title"></h3>
+        <p>瓶子的内容和附件都会删掉，不能恢复。扔它和捡到它的人也看不到了。</p>
+        <div class="modal-actions">
+          <button id="confirm-cancel" class="row-action" type="button">取消</button>
+          <button id="confirm-ok" class="btn danger" type="button">删除</button>
+        </div>
+      </div>
+    </div>
+    <div id="snackbar" class="snackbar hidden" role="status"></div>
+    <script type="module" src="./app.js?v=1.0.0"></script>
+  </body>
+</html>
