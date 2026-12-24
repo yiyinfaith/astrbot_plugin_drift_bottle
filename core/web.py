@@ -10,14 +10,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .bucket import BucketError
 from .courier import Courier, CourierError
 from .media import MB, MediaError, MediaFolder
-from .store import EVERYWHERE, PANEL, SORTS, Attachment, Bottle, BottleStore, Note, Place, User
+from .store import EVERYWHERE, PANEL, SORTS, Attachment, Bottle, BottleStore, Note, Place, User, settle
 from .timer import LONGEST
+from .vault import Vault
 
 PAGE_SIZE = 20
 PREVIEW_LIMIT = 20 * MB
-STAGED_SECONDS = 3600
+FULL = "附件总空间满了，请先删除一些漂流瓶，或在插件配置里调大上限"
+STAGED_SECONDS = 86400  # 编辑框可能开很久，关掉时页面会主动清理
 PREVIEW_TYPES = {
     "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif",
     "video/mp4", "video/webm",
@@ -41,9 +44,10 @@ class Limits:
 
 class WebApi:
     def __init__(
-        self, store: BottleStore, folder: MediaFolder, limits: Limits, courier: Courier, *, isolated: bool
+        self, store: BottleStore, folder: MediaFolder, limits: Limits, courier: Courier, vault: Vault, *, isolated: bool
     ) -> None:
         self._courier = courier
+        self._vault = vault
         self._limits = limits
         self._staged: dict[str, tuple[Attachment, float]] = {}
         self._store = store
@@ -72,6 +76,7 @@ class WebApi:
             "pages": pages,
             "summary": await asyncio.to_thread(self._store.summary),
             "isolated": self._isolated,
+            "bucket": {"enabled": self._vault.enabled, "error": self._vault.error},
             "limits": {"text": self._limits.text, "images": self._limits.images, "file_mb": self._limits.file_mb},
         }
 
@@ -104,15 +109,19 @@ class WebApi:
 
     async def file(self, query: Mapping[str, Any]) -> tuple[Attachment, Path]:
         item = await asyncio.to_thread(self._store.attachment, _int(query.get("id")))
-        if item is None or not self._folder.path(item).is_file():
+        try:
+            path = await self._vault.fetch(item) if item else None
+        except BucketError as exc:
+            raise WebError(f"存储桶出错：{exc}", 502) from exc
+        if item is None or path is None:
             raise WebError("文件已经不在了", 404)
-        return item, self._folder.path(item)
+        return item, path
 
     # ---------- 修改 ----------
 
     async def delete(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        count, paths = await asyncio.to_thread(self._store.delete, *_ids(body.get("ids")))
-        await asyncio.to_thread(self._folder.remove, paths)
+        count, paths = await settle(self._store.delete, *_ids(body.get("ids")))
+        await self._vault.remove(paths)
         if not count:
             raise WebError("这些漂流瓶已经不在了", 404)
         return {"count": count}
@@ -180,7 +189,7 @@ class WebApi:
         if limit := self._limits.storage_mb * MB:
             staged = sum(item.size for item, _ in self._staged.values())
             if await asyncio.to_thread(self._store.stored_bytes) + staged > limit:
-                raise WebError("附件总空间满了，请先删除一些漂流瓶，或在插件配置里调大上限")
+                raise WebError(FULL)
 
     async def save(self, body: Mapping[str, Any], username: str) -> dict[str, Any]:
         """新建或修改漂流瓶；body 里有 id 时是修改。"""
@@ -189,6 +198,9 @@ class WebApi:
             old = await asyncio.to_thread(self._store.get, _int(body.get("id")))
             if old is None:
                 raise WebError("这个漂流瓶已经不在了", 404)
+        place = Place("", "") if old else await self._target(str(body.get("scope") or EVERYWHERE))
+        stored = await asyncio.to_thread(self._store.stored_bytes)
+        # 从这里到取走暂存的附件之间不能有 await，免得重复提交的请求用到同一个附件
         content = str(body.get("content") or "").strip()
         name = " ".join(str(body.get("sender_name") or "").split())[:50] or "匿名"
         poke = body.get("poke") is True
@@ -203,6 +215,8 @@ class WebApi:
         # 上限调小以后，旧瓶子没动过的部分照样能保存
         if len(content) > self._limits.text and not (old and content == old.content):
             raise WebError(f"内容太长了，最多 {self._limits.text} 字，现在有 {len(content)} 字")
+        if added and 0 < self._limits.storage_mb * MB < stored + sum(a.size for a in added):
+            raise WebError(FULL)
         images = sum(a.kind == "image" for a in [*kept, *added])
         if images > self._limits.images and any(a.kind == "image" for a in added):
             raise WebError(f"图片太多了，每个瓶子最多 {self._limits.images} 张，现在有 {images} 张")
@@ -213,16 +227,16 @@ class WebApi:
             now = time.time()
             if not now < open_at <= now + LONGEST:
                 raise WebError("定时要选一个以后的时间，最多 10 年")
-        place = Place("", "") if old else await self._target(str(body.get("scope") or EVERYWHERE))
 
         try:
             for token in tokens:
                 self._folder.commit(self._staged.pop(token)[0])
             if old is None:
                 user = User(PANEL, username, name)
-                bottle_id = await asyncio.to_thread(self._store.add, user, place, content, poke, added, open_at=open_at)
+                bottle_id = await settle(self._store.add, user, place, content, poke, added, open_at=open_at)
+                self._vault.changed.set()
                 return {"id": bottle_id}
-            dropped = await asyncio.to_thread(
+            dropped = await settle(
                 self._store.update,
                 old.id,
                 content=content,
@@ -237,7 +251,7 @@ class WebApi:
         except BaseException:
             await asyncio.to_thread(self._folder.remove, [a.path for a in added])
             raise
-        await asyncio.to_thread(self._folder.remove, dropped)
+        await self._vault.remove(dropped)
         return {"id": old.id}
 
     async def _target(self, scope: str) -> Place:
@@ -278,7 +292,7 @@ class WebApi:
             "name": item.name,
             "size": item.size,
             "type": item.mime.partition("/")[0],
-            "missing": not self._folder.path(item).is_file(),
+            "missing": not item.remote and not self._folder.path(item).is_file(),
             "previewable": _previewable(item),
         }
 

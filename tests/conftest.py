@@ -127,7 +127,7 @@ async def run(handler, *args):
 
 
 @pytest.fixture
-def make(tmp_path, monkeypatch):
+async def make(tmp_path, monkeypatch):
     monkeypatch.setattr(StarTools, "get_data_dir", classmethod(lambda cls, name=None: tmp_path))
     made = []
 
@@ -135,13 +135,14 @@ def make(tmp_path, monkeypatch):
         context = MagicMock()
         context.get_config.return_value = {"wake_prefix": ["/"], "timezone": "Asia/Shanghai"}
         context.send_message = AsyncMock(return_value=True)
-        unlimited = {"daily_throws": 0, "daily_picks": 0, "cooldown_seconds": 0}
+        unlimited = {"daily_throws": 0, "daily_picks": 0, "cooldown_seconds": 0, "junk_probability": 0}
         plugin = main.DriftBottlePlugin(context, Config({**unlimited, **config}))
         made.append(plugin)
         return plugin
 
     yield build
     for plugin in made:
+        await plugin.vault.close()
         plugin.store.close()
 
 

@@ -1,15 +1,20 @@
 import asyncio
 import base64
+import hashlib
+import io
 import json
+import os
 import sqlite3
 import sys
 import time
 import zipfile
+from datetime import UTC, datetime
 from pathlib import Path
 
 import astrbot.api.message_components as Comp
 import pytest
 from aiohttp import web
+from PIL import Image as PILImage
 from conftest import PNG, ROOT, Bot, Config, Event, assert_no_full_stop, main, notices, run
 
 
@@ -152,6 +157,29 @@ async def test_storage_limit(make, server):
     assert len(files(plugin)) == 1
 
 
+async def test_storage_limit_with_simultaneous_throws(make, server):
+    plugin = make(max_storage_mb=1)
+    chain = [Comp.Reply(id=1, chain=[Comp.File(name="a.zip", url=f"{server}/ok?n=700000")]), Comp.Plain("/扔漂流瓶")]
+    results = await asyncio.gather(*(run(plugin.throw_bottle, Event(chain=chain, user=str(i))) for i in range(5)))
+    assert sum("编号是" in text for text in results) == 1 and sum("空间满了" in text for text in results) == 4
+    assert len(files(plugin)) == 1
+
+
+async def test_sender_cannot_name_a_server_file(plugin, server, tmp_path, monkeypatch):
+    """QQ 的视频和语音可以起任意文件名，写成服务器上的路径时不能把那个文件装进瓶子。"""
+    secret = tmp_path / "cmd_config.json"
+    secret.write_text("secret")
+    video = Comp.Video(file=str(secret), url=f"{server}/ok")
+    assert "编号是 1" in await run(plugin.throw_bottle, Event(chain=[Comp.Plain("/扔漂流瓶"), video]))
+    [item] = plugin.store.get(1).attachments
+    assert plugin.folder.path(item).read_bytes() == b"x" * 10
+    monkeypatch.chdir(tmp_path)
+    for name in (str(secret), secret.as_uri(), "cmd_config.json"):
+        for component in (Comp.Video(file=name), Comp.Record(file=name), Comp.Image(file=name)):
+            assert "没扔出去" in await run(plugin.throw_bottle, Event(chain=[Comp.Plain("/扔漂流瓶"), component]))
+    assert len(files(plugin)) == 1
+
+
 async def test_onebot_fallback_when_adapter_drops_file(plugin, server):
     segment = {"type": "file", "data": {"file": "影片.mp4", "file_id": "/abc"}}
     bot = Bot(get_msg={"message": [segment]}, get_group_file_url={"url": f"{server}/ok"})
@@ -171,7 +199,8 @@ async def test_quote_with_auto_mention(plugin):
     async def listen(*chain, woken=False):
         event = Event(chain=list(chain))
         event.is_at_or_wake_command = woken
-        return await run(plugin.quote_with_auto_mention, event)
+        event.message_str = "扔漂流瓶" if woken else ""
+        return await run(plugin.missed_command, event)
 
     assert "编号是 1" in await listen(reply, at, Comp.Plain("/扔漂流瓶"))
     assert plugin.store.get(1).content == "被引用的话"
@@ -308,6 +337,19 @@ async def test_discord_splits_long_text(plugin):
     assert len(texts) == 3 and all(len(t) <= 1900 for t in texts) and "".join(texts).count("长") == 4500
 
 
+async def test_discord_sends_text_first_and_reports_oversized(plugin, picture, monkeypatch):
+    chain = [
+        Comp.Plain("/扔漂流瓶 你好"),
+        Comp.Image.fromFileSystem(str(picture)),
+        Comp.Image.fromFileSystem(str(picture)),
+    ]
+    await run(plugin.throw_bottle, Event(chain=chain))
+    plugin.store._db.execute("UPDATE attachments SET size = 11 * 1048576, name = '大图.png' WHERE id = 1")
+    event, _ = await pick(plugin, platform="discord")
+    assert [[type(c) for c in chain] for chain in event.sent] == [[Comp.Plain], [Comp.Image], [Comp.Plain]]
+    assert "大图.png 超过了 Discord 的 10 MB 上限" in event.sent[2][0].text
+
+
 async def test_long_replies_are_forwarded(make):
     plugin = make(help_text="帮助" * 300)
     results = [r async for r in plugin.bottle_help(Event())]
@@ -384,9 +426,16 @@ async def test_help_matches_commands(plugin):
         "剩余漂流瓶",
         "回漂流瓶",
         "举报漂流瓶",
-        "漂流瓶排行",
+        "漂流瓶排行榜",
     }
     assert all(f"/{name}" in text for name in names - {"漂流瓶帮助"})
+
+
+async def test_example_dates_are_in_the_future(plugin):
+    year = datetime.now().year + 1
+    assert f"-t {year}-01-01" in await run(plugin.bottle_help, Event())
+    assert f"-t {year}-01-01" in await throw(plugin, "你好 -t 3个")
+    assert f"{year}-01-01" in await throw(plugin, f"你好 -t {year}-01-01")
 
 
 async def test_help_is_editable(make):
@@ -400,7 +449,9 @@ async def test_help_is_editable(make):
 
 def test_config_hints_have_no_full_stop():
     schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
-    for item in schema.values():
+    group = schema.pop("bucket")
+    assert_no_full_stop(group["hint"])
+    for item in [*schema.values(), *group["items"].values()]:
         assert_no_full_stop(item["description"])
         assert_no_full_stop(item["hint"])
         assert_no_full_stop(str(item["default"]) if item["type"] != "list" else "\n".join(item["default"]))
@@ -454,7 +505,7 @@ async def test_cooldown(make):
 
 
 async def test_junk(make):
-    plugin = make(junk_chance=100, junk_texts=["一只靴子", " "], daily_picks=1)
+    plugin = make(junk_probability=1, junk_messages=["一只靴子", " "], daily_picks=1)
     await throw(plugin, "a")
     assert (await pick(plugin))[1] == "一只靴子"
     assert "今天已经捡了 1 个" in (await pick(plugin))[1]
@@ -484,20 +535,32 @@ async def test_timed_bottle(plugin):
 
 @pytest.mark.parametrize(
     ("text", "content", "seconds"),
-    [("a -t 90分钟", "a", 5400), ("a -t2小时 b", "a b", 7200), ("-t 1 周", "", 604800), ("a -t 1h", "a", 3600)],
+    [("a -t 90分钟", "a", 5400), ("a b -t2小时", "a b", 7200), ("-t 1 周", "", 604800), ("a -t 1h", "a", 3600)],
 )
 def test_timer_units(text, content, seconds):
-    rest, open_at = main.take(text, None)
-    assert " ".join(rest.split()) == content and abs(open_at - time.time() - seconds) < 5
+    rest, _, open_at = main.options(text, None)
+    assert rest == content and abs(open_at - time.time() - seconds) < 5
 
 
 async def test_timer_dates_and_mistakes(plugin):
-    content, open_at = main.take("a -t 2033-01-02 08:30", main.ZoneInfo("Asia/Shanghai"))
-    assert (content, open_at) == ("a", 1988238600)
-    assert main.take("x-t 3天 ls -t foo bar", None) == ("x-t 3天 ls -t foo bar", 0)
+    zone = main.ZoneInfo("Asia/Shanghai")
+    assert main.options("a -t 2033-01-02 08:30 -p", zone) == ("a", True, 1988238600)
+    assert main.options("a -p -t 2033-01-02 08:30", zone) == ("a", True, 1988238600)
+    # 只认末尾的选项，正文里的原样保留
+    for text in ("x-t 3天 ls -t foo bar", "先 mkdir -p /data 再启动", "docker run -t 3d ubuntu bash", "ls -t foo"):
+        assert main.options(text, None) == (text, False, 0)
     for text, reason in (
         ("a -t 明天", "没看懂"),
         ("a -t", "没看懂"),
+        ("a -t 明天 8点", "没看懂"),
+        ("a -t 2027/1/1 08:00", "没看懂"),
+        ("a -t 2033-01-01 8点", "没看懂"),
+        ("a -t 1 小时 30 分钟", "没看懂"),
+        ("a -t 1 个 月", "没看懂"),
+        ("-t 3天\n生日快乐", "没看懂"),
+        ("-t 3d 生日快乐 小明 加油", "没看懂"),
+        ("生日快乐 -t 3天 小明 加油 呀", "没看懂"),
+        ("生日快乐 -t 2033-01-01 08:00\n小明", "没看懂"),
         ("a -t 2030-02-31", "没有 2030-02-31"),
         ("a -t 2001-01-01", "已经过了"),
         ("a -t 99年", "最多 10 年"),
@@ -553,10 +616,17 @@ async def test_reply_back_and_forth(make):
     # 扔的人引用通知接着回，送到捡瓶子的群
     assert "送给捡到 1 号" in await reply("祝你实现", text)
     assert notices(plugin)[-1][:2] == ("aiocqhttp:GroupMessage:200", "2")
+    # 引用了看不出编号的消息，或别人的瓶子，不能悄悄换成最近的那个
+    chain = [Comp.Reply(id=1, chain=[]), Comp.Plain("/回漂流瓶 你好")]
+    assert "请写上编号" in await run(plugin.reply_bottle, Event(chain=chain, **red))
+    assert "没有扔过或捡到过 1 号" in await reply("你好", card, user="7")
+    refusal = await reply("520 爱你", **red)
+    assert "没有扔过或捡到过 520 号" in refusal and "/回漂流瓶 1 520 爱你" in refusal
+    assert "1 号" in await reply("第三句", "编号：1", **red)
     # 不引用：写编号，或默认最近的一个
     assert "2 号" in await reply("#2 你好", **red)
     assert "2 号" in await reply("谢谢")
-    assert [note.content for note in plugin.store.get(1).replies] == ["3 个愿望", "祝你实现"]
+    assert [note.content for note in plugin.store.get(1).replies] == ["3 个愿望", "祝你实现", "第三句"]
     # 不相干的人、没捡到的、空的、太长的
     assert "没有扔过或捡到过 1 号" in await reply("1 你好", user="7")
     assert "还没有捡到过" in await reply("你好", user="7")
@@ -568,7 +638,7 @@ async def test_reply_back_and_forth(make):
     assert "2 条回应" in listing
     event = Event(user="2")
     await run(plugin.my_bottles, event, "1")
-    assert "💌 回应（2 条）" in event.sent[0][0].text and "祝你实现" in event.sent[0][0].text
+    assert "💌 回应（3 条）" in event.sent[0][0].text and "祝你实现" in event.sent[0][0].text
 
 
 async def test_reply_limits_and_failures(plugin):
@@ -579,10 +649,10 @@ async def test_reply_limits_and_failures(plugin):
     async def reply(**kwargs):
         return await run(plugin.reply_bottle, Event("/回漂流瓶 在吗", **kwargs))
 
-    assert "没能马上送到" in await reply(user="2")
+    assert "不一定会收到提醒" in await reply(user="2")
     plugin.context.send_message.side_effect = None
     plugin.context.send_message.return_value = False
-    assert "没能马上送到" in await reply(user="2")
+    assert "不一定会收到提醒" in await reply(user="2")
     for _ in range(3):
         await reply(user="2")
     assert "已经连续回应 5 条" in await reply(user="2")
@@ -594,14 +664,612 @@ async def test_reply_limits_and_failures(plugin):
     assert "回应（" not in event.sent[0][0].text and plugin.store.get(1).replies == []
 
 
+async def test_quoted_number_ignores_the_content(plugin):
+    """长瓶子在 Discord 上拆成几条，正文里提到的编号不能当成这个瓶子的编号。"""
+    for _ in range(2):
+        await throw(plugin, "短的", platform="discord")
+    await throw(plugin, "长" * 2500 + "\n编号 1，上次的 1 号漂流瓶真有意思", platform="discord")
+    red = {"user": "2", "platform": "discord"}
+    pieces = {}
+    for _ in range(3):
+        event, _ = await pick(plugin, **red)
+        pieces[plugin.store.latest(main.User("discord", "2", ""))] = [chain[0].text for chain in event.sent]
+    number = main.texts.bottle_number
+    assert [number(piece) for piece in (pieces[3][0], pieces[3][-1], pieces[2][0])] == [3, 3, 2]
+    assert number("长长\n上次的 1 号漂流瓶真有意思\n长长") is None
+    await run(plugin.reply_bottle, Event("/回漂流瓶 1 编号 9", **red))
+    notice = notices(plugin)[-1][2]
+    assert number(notice) == number(f"小明：\n{notice}") == 1
+    assert number("🍾 你的 7 号漂流瓶漂了 3 天，被人捡到了") == 7
+    assert number(await throw(plugin, "再来")) == 4
+    assert number(await run(plugin.report_bottle, Event("/举报漂流瓶 2 8 号漂流瓶", **red))) == 2
+    assert number(await run(plugin.reply_bottle, Event("/回漂流瓶 2 你好", **red))) == 2
+
+
+async def test_reply_after_release(plugin):
+    """回应的同时瓶子被放回海里，回应不能留给下一个人看到。"""
+    await throw(plugin, "你好")
+    await pick(plugin)
+    stale = plugin.store.get(1)
+    await plugin.web.release({"ids": [1]})
+    red = main.User("aiocqhttp", "2", "小红")
+    with pytest.raises(main.CourierError, match="放回海里"):
+        await plugin.courier.reply(stale, red, "悄悄话")
+    assert plugin.store.get(1).replies == []
+    await plugin.web.delete({"ids": [1]})
+    assert plugin.store.report(1, red, "") is False
+
+
+async def test_old_notice_after_repick(plugin):
+    """瓶子放回海里又被别人捡到后，引用以前的通知不能把话发给新的人。"""
+    await throw(plugin, "你好")
+    await pick(plugin)
+    await run(plugin.reply_bottle, Event("/回漂流瓶 我是小红", user="2", name="小 *红* @all💌 7"))
+    old = notices(plugin)[-1][2]
+
+    async def answer(quote):
+        # 适配器给的引用时间其实是收到消息的时间，不能用来判断
+        chain = [Comp.Reply(id=1, chain=[Comp.Plain(quote)], time=int(time.time())), Comp.Plain("/回漂流瓶 你好呀")]
+        return await run(plugin.reply_bottle, Event(chain=chain))
+
+    assert "送给捡到 1 号" in await answer(old.replace("*", ""))  # Telegram 去掉了 Markdown 记号
+    assert "送给捡到 1 号" in await answer(old) and "送给捡到 1 号" in await answer(f"小明：\n{old}")
+    event = Event()
+    await run(plugin.my_bottles, event, "1")
+    card, sent = event.sent[0][0].text, "💌 回应已经送给捡到 1 号漂流瓶的人"
+    assert "送给捡到 1 号" in await answer(card) and "送给捡到 1 号" in await answer(sent)
+    await plugin.web.release({"ids": [1]})
+    assert "以前的通知" in await answer(old)
+    await pick(plugin, user="3", name="小刚", group="300")
+    plugin.store._db.execute("UPDATE bottles SET picked_at = picked_at + 60")
+    assert "以前的通知" in await answer(card) and "以前的通知" in await answer(sent)
+    plugin.store._db.execute("UPDATE bottles SET picked_at = picked_at - 60")
+    assert "以前的通知" in await answer(old)
+    assert "以前的通知" in await answer("🍾 你的 1 号漂流瓶漂了 3 天，被人捡到了")
+    assert "送给捡到" in await answer(notices(plugin)[-1][2])  # 最新的捡到通知
+    plugin.store._db.execute("DELETE FROM replies")
+    await run(plugin.reply_bottle, Event("/回漂流瓶 我是小刚", user="3", name="小刚"))
+    assert "以前的通知" in await answer(old)
+    assert [note.content for note in plugin.store.get(1).replies] == ["我是小刚"]
+    assert "送给捡到" in await answer(notices(plugin)[-1][2])
+    assert "送给捡到" in await answer("🌊 漂流瓶已经扔进大海，编号是 1")
+
+
+async def test_picture_or_face_between_command_and_text(plugin, picture):
+    """QQ 的适配器去掉空格后，指令名和文字连在一起，AstrBot 认不出来。"""
+    image = Comp.Image.fromFileSystem(str(picture))
+    for i, (middle, group) in enumerate(((image, "100"), (Comp.Face(id=14), "100"), (image, "")), 1):
+        event = Event(chain=[Comp.Plain("/扔漂流瓶"), middle, Comp.Plain("你好呀")], group=group)
+        event.message_str = "扔漂流瓶你好呀"
+        assert f"编号是 {i}" in await run(plugin.missed_command, event)
+        assert "你好呀" in plugin.store.get(i).content
+    # AstrBot 自己认得出来的不能重复执行；飞书的富文本消息前面有空格
+    for text in ("扔漂流瓶 你好", " 扔漂流瓶 你好"):
+        event = Event("/扔漂流瓶 你好")
+        event.message_str = text
+        assert await run(plugin.missed_command, event) == ""
+
+
+async def test_cancelled_while_picking(make, picture, monkeypatch):
+    """AstrBot 重启时会取消正在处理的消息：还没看到内容的放回海里，看到了的算捡走。"""
+    plugin = make(daily_picks=1)
+    await run(plugin.throw_bottle, Event(chain=[Comp.Plain("/扔漂流瓶 你好"), Comp.Image.fromFileSystem(str(picture))]))
+
+    async def cancelled_when(blocked):
+        event, reached = Event("/捡漂流瓶", user="2", platform="telegram"), asyncio.Event()
+        send = event.send
+
+        async def slow_send(chain):
+            if isinstance(chain.chain[0], blocked):
+                reached.set()
+                await asyncio.sleep(60)
+            await send(chain)
+
+        event.send = slow_send
+        task = asyncio.create_task(run(plugin.pick_bottle, event))
+        await reached.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return plugin.store.get(1).picker
+
+    assert await cancelled_when(Comp.Plain) is None
+    assert (await cancelled_when(Comp.Image)).id == "2"  # 次数已经退回，才能再捡一次
+
+
+async def test_fetch_error_after_text_is_out(plugin, picture, monkeypatch):
+    """文字发出后取附件出什么错都只算附件没发出来，不能说瓶子放回海里了。"""
+    await run(plugin.throw_bottle, Event(chain=[Comp.Plain("/扔漂流瓶 你好"), Comp.Image.fromFileSystem(str(picture))]))
+
+    async def closed(item):
+        raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+
+    monkeypatch.setattr(plugin.vault, "fetch", closed)
+    event, reply = await pick(plugin, platform="telegram")
+    assert reply == "" and "图片 没发出来" in event.sent[-1][0].text
+    assert plugin.store.get(1).picker.id == "2" and "被人捡到了" in notices(plugin)[-1][2]
+
+
+async def test_cancelled_while_saving(plugin, picture, monkeypatch):
+    """写数据库时被取消，瓶子已经入海的，附件要留着。"""
+    add, started = plugin.store.add, asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def slow_add(*args, **kwargs):
+        loop.call_soon_threadsafe(started.set)
+        time.sleep(0.2)
+        return add(*args, **kwargs)
+
+    monkeypatch.setattr(plugin.store, "add", slow_add)
+    chain = [Comp.Plain("/扔漂流瓶 你好"), Comp.Image.fromFileSystem(str(picture))]
+
+    async def throwing():
+        await run(plugin.throw_bottle, Event(chain=chain))
+        await asyncio.sleep(0)
+
+    task = asyncio.create_task(throwing())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    [item] = plugin.store.get(1).attachments
+    assert plugin.folder.path(item).is_file()
+
+
+async def test_slack_files_need_token(plugin, monkeypatch):
+    """Slack 不带令牌时会跳到登录网页，不能把网页当成文件存下来。"""
+
+    async def file(request):
+        if request.headers.get("Authorization") != "Bearer good":
+            raise web.HTTPFound("/login")
+        return web.Response(body=b"video")
+
+    async def login(_):
+        return web.Response(text="<html>login</html>", content_type="text/html")
+
+    app = web.Application()
+    app.add_routes([web.get("/v.mp4", file), web.get("/login", login)])
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    address = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/v.mp4"
+    media = sys.modules[main.MediaFolder.__module__]
+
+    async def throw_with(token):
+        event = Event(chain=[Comp.Plain("/扔漂流瓶 hi"), Comp.File(name="v.mp4", url=address)], platform="slack")
+        event.web_client = type("Client", (), {"token": token})()
+        assert media._slack_token(event, "https://files.slack.com/a") == token
+        assert media._slack_token(event, "https://evil.com/files.slack.com") == ""
+        monkeypatch.setattr(media, "_slack_token", lambda event, url: token)
+        text = await run(plugin.throw_bottle, event)
+        monkeypatch.undo()
+        return text
+
+    assert "files:read" in await throw_with("bad")
+    assert "编号是 1" in await throw_with("good")
+    [item] = plugin.store.get(1).attachments
+    assert plugin.folder.path(item).read_bytes() == b"video"
+    await runner.cleanup()
+
+
+async def test_quote_and_mention_bot_without_prefix(plugin):
+    """QQ 引用别人时自动 @ 了对方，再 @ 机器人，不写前缀也要能用。"""
+    chain = [
+        Comp.Reply(id=1, chain=[Comp.Plain("话")]),
+        Comp.At(qq="5", name="张三"),
+        Comp.At(qq="999", name="机器人"),
+        Comp.Plain("扔漂流瓶 你好"),
+    ]
+    event = Event(chain=chain)
+    event.message_str = "@张三(5) 扔漂流瓶 你好"
+    assert "编号是 1" in await run(plugin.missed_command, event)
+    assert plugin.store.get(1).content == "你好"
+
+
+async def test_platform_without_quotes_needs_number(plugin):
+    """KOOK 等平台看不到引用，没写编号时不能猜，提示里直接带上编号。"""
+    for text in ("a", "b"):
+        await throw(plugin, text, platform="kook")
+        event, _ = await pick(plugin, platform="kook")
+    number = plugin.store.latest(main.User("kook", "2", ""))
+    assert event.sent[0][0].text.endswith(f"发送 /回漂流瓶 {number} 内容，可以回应扔瓶子的人")
+    red = {"user": "2", "platform": "kook"}
+    assert "请写上漂流瓶的编号" in await run(plugin.reply_bottle, Event("/回漂流瓶 谢谢你", **red))
+    assert "请写上漂流瓶的编号" in await run(plugin.report_bottle, Event("/举报漂流瓶 广告", **red))
+    await run(plugin.reply_bottle, Event("/回漂流瓶 1 谢谢你", **red))
+    assert notices(plugin)[-1][2].endswith("发送 /回漂流瓶 1 内容，可以接着回")
+
+
+async def test_failed_pick_does_not_undo_what_happened_since(plugin):
+    """平台报了错但消息其实发出去了：已经回应的不能抹掉，换人捡到的不能抢回来。"""
+    await throw(plugin, "你好")
+    event = Event("/捡漂流瓶", user="2")
+
+    async def reply_then_fail(chain):
+        if not plugin.store.get(1).replies:
+            await run(plugin.reply_bottle, Event("/回漂流瓶 1 收到啦", user="2"))
+        raise TimeoutError
+
+    event.send = reply_then_fail
+    assert await run(plugin.pick_bottle, event) == ""
+    assert [note.content for note in plugin.store.get(1).replies] == ["收到啦"]
+
+    await plugin.web.release({"ids": [1]})
+
+    async def repicked_then_fail(chain):
+        if plugin.store.get(1).picker.id == "2":
+            await plugin.web.release({"ids": [1]})
+            await pick(plugin, user="3")
+        raise TimeoutError
+
+    event.send = repicked_then_fail
+    assert await run(plugin.pick_bottle, event) == ""
+    assert plugin.store.get(1).picker.id == "3"
+
+
+async def test_stop_waits_for_commands(make, monkeypatch):
+    """停用插件时，正在捡的先做完或还回去，再关数据库。"""
+    plugin = make(daily_picks=1)
+    await throw(plugin, "你好")
+    monkeypatch.setattr(main, "STOP_TIMEOUT", 0.2)
+    event, reached = Event("/捡漂流瓶", user="2"), asyncio.Event()
+
+    async def stuck(chain):
+        reached.set()
+        await asyncio.sleep(60)
+
+    event.send = stuck
+    task = asyncio.create_task(run(plugin.pick_bottle, event))
+    await reached.wait()
+    await asyncio.wait_for(plugin.terminate(), 5)
+    assert task.cancelled()
+    plugin = make(daily_picks=1)
+    assert plugin.store.get(1).picker is None
+    assert (await pick(plugin))[0].sent
+
+
+async def test_timer_edit_while_picked(plugin, monkeypatch):
+    """管理员改定时的瞬间瓶子被捡走，不能变成已经捡走却还没开放。"""
+    await throw(plugin, "你好")
+    update = plugin.store.update
+
+    def picked_first(*args, **kwargs):
+        plugin.store.pick(main.User("aiocqhttp", "2", "小红"), main.Place("a", "a"), None)
+        return update(*args, **kwargs)
+
+    monkeypatch.setattr(plugin.store, "update", picked_first)
+    await plugin.web.save({"id": 1, "content": "你好", "open_at": int(time.time()) + 86400}, "admin")
+    assert plugin.store.get(1).open_at == 0 and plugin.store.get(1).picker
+
+
+async def test_stop_while_backing_up(make, s3, monkeypatch):
+    plugin, started, loop = make(bucket=s3.config), asyncio.Event(), asyncio.get_running_loop()
+    await throw(plugin, "你好")
+
+    def slow(path):
+        with path.open("wb") as output:
+            loop.call_soon_threadsafe(started.set)
+            time.sleep(0.3)
+            output.write(b"x")
+
+    monkeypatch.setattr(plugin.store, "backup", slow)
+    await plugin.initialize()
+    await started.wait()
+    await asyncio.wait_for(plugin.terminate(), 5)
+    assert files(plugin) == []
+
+
+async def test_chatter_is_not_woken(plugin):
+    """普通聊天不能激活插件，否则会占用 AstrBot 的限流名额；漏掉的指令要能激活。"""
+    [handler] = [
+        h
+        for h in main.star_handlers_registry.get_handlers_by_module_name(main.__name__)
+        if h.handler_name == "missed_command"
+    ]
+    [item] = handler.event_filters
+    reply = Comp.Reply(id=1, chain=[Comp.Plain("话")])
+
+    def active(*chain, woken=False, text=""):
+        event = Event(chain=list(chain))
+        event.is_at_or_wake_command, event.message_str = woken, text
+        return item.filter(event, None)
+
+    assert not active(Comp.Plain("今天天气不错"))
+    assert not active(reply, Comp.Plain("说得对"))
+    assert not active(Comp.Plain("/帮助"), woken=True, text="帮助")
+    assert not active(Comp.Plain("/扔漂流瓶 你好"), woken=True, text="扔漂流瓶 你好")
+    assert active(reply, Comp.At(qq="5", name="张三"), Comp.Plain("/扔漂流瓶"))
+
+
+async def test_quoted_voice_with_transcription(plugin, server):
+    """打开语音转文字后，引用里的语音已经被换成文字，要取回原来的语音。"""
+    plugin.context.get_config.return_value["provider_stt_settings"] = {"enable": True}
+    voice = {"message": [{"type": "record", "data": {"file": "a.amr", "url": f"{server}/ok"}}]}
+    chain = [Comp.Reply(id=1, chain=[Comp.Plain("啦啦啦")]), Comp.Plain("/扔漂流瓶 听我唱歌")]
+    assert "1 条语音" in await run(plugin.throw_bottle, Event(chain=chain, bot=Bot(get_msg=voice)))
+    chain = [Comp.Reply(id=1, chain=[Comp.Plain("只是文字")]), Comp.Plain("/扔漂流瓶")]
+    for answer in ({"message": [{"type": "text", "data": {"text": "只是文字"}}]}, RuntimeError("读不到")):
+        assert "编号是" in await run(plugin.throw_bottle, Event(chain=chain, bot=Bot(get_msg=answer)))
+    assert plugin.store.get(3).content == "只是文字"
+
+
+async def test_settle_survives_repeated_cancel():
+    settle = sys.modules[main.BottleStore.__module__].settle
+    results = []
+
+    def slow():
+        time.sleep(0.2)
+        return "写好了"
+
+    async def work():
+        results.append(await settle(slow))
+        await asyncio.sleep(0)
+        results.append("不该到这里")
+
+    task = asyncio.create_task(work())
+    for _ in range(3):
+        await asyncio.sleep(0.03)
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert results == ["写好了"]
+
+
+async def test_renamed_command_with_space(plugin, monkeypatch):
+    names = plugin._names
+    monkeypatch.setattr(plugin, "_names", lambda name: ["瓶子 扔"] if name == "throw_bottle" else names(name))
+    assert await run(plugin.missed_command, Event("/瓶子  扔 你好")) == ""  # AstrBot 自己会执行
+
+
+async def test_prepared_file_is_used_before_the_link(plugin, tmp_path):
+    """AstrBot 已经把语音转好放在 path 里时，链接过期也能装进瓶子。"""
+    (tmp_path / "voice.wav").write_bytes(b"wav")
+    record = Comp.Record(file="a.amr", url="http://127.0.0.1:9/a.amr")
+    record.path = str(tmp_path / "voice.wav")
+    assert "编号是 1" in await run(plugin.throw_bottle, Event(chain=[Comp.Plain("/扔漂流瓶"), record]))
+
+
+async def test_undeleted_files_are_swept(plugin, picture, monkeypatch):
+    """删除时文件正被占用，过后要清掉；数据库是空的时一个都不能动。"""
+    await run(plugin.throw_bottle, Event(chain=[Comp.Plain("/扔漂流瓶"), Comp.Image.fromFileSystem(str(picture))]))
+    [used] = files(plugin)
+    other = plugin.folder.root / "用户自己放的.txt"
+    for path in (plugin.folder.root / f"{'a' * 32}.png", plugin.folder.root / ("b" * 32), other):
+        path.write_bytes(b"x")
+        os.utime(path, (1, 1))
+    os.utime(plugin.folder.root / used, (1, 1))
+    recent = plugin.folder.root / f"{'c' * 32}.png"
+    recent.write_bytes(b"x")
+    monkeypatch.setattr(plugin.store, "has_bottles", lambda: False)
+    await plugin.clean()
+    assert len(files(plugin)) == 5
+    monkeypatch.undo()
+    await plugin.clean()
+    assert files(plugin) == sorted([used, other.name, recent.name])
+
+
+async def test_pick_refunds_when_database_fails(make, monkeypatch):
+    plugin = make(daily_picks=1)
+    await throw(plugin, "你好")
+    pick_bottle = plugin.store.pick
+
+    def broken(*args):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(plugin.store, "pick", broken)
+    assert "没能捞上来" in (await pick(plugin))[1]
+    monkeypatch.setattr(plugin.store, "pick", pick_bottle)
+    assert (await pick(plugin))[0].sent
+
+
+async def test_face_text_right_after_command(plugin):
+    """QQ 官方和 Satori 把表情写成文字，紧跟在指令后面时 AstrBot 认不出来。"""
+    for i, face in enumerate(("[表情]", "[表情:[满头问号]]"), 1):
+        assert f"编号是 {i}" in await run(plugin.missed_command, Event(f"/扔漂流瓶{face}你好"))
+        assert plugin.store.get(i).content == f"{face}你好"
+
+
+async def test_stop_while_database_fails(make, monkeypatch):
+    """重载插件时数据库刚好写不进去，也要能停下来。"""
+    plugin, started, loop = make(), asyncio.Event(), asyncio.get_running_loop()
+
+    def full(before):
+        loop.call_soon_threadsafe(started.set)
+        time.sleep(0.2)
+        raise sqlite3.OperationalError("disk is full")
+
+    monkeypatch.setattr(plugin.store, "expire", full)
+    await plugin.initialize()
+    await started.wait()
+    await asyncio.wait_for(plugin.terminate(), 5)
+
+
+async def test_cancelled_while_cleaning(plugin, picture, monkeypatch):
+    """清理到期附件时重载插件，文件不能留在磁盘上没人管。"""
+    await run(plugin.throw_bottle, Event(chain=[Comp.Plain("/扔漂流瓶 你好"), Comp.Image.fromFileSystem(str(picture))]))
+    await pick(plugin)
+    plugin.store._db.execute("UPDATE bottles SET picked_at = 1")
+    plugin.store._db.execute("UPDATE attachments SET added_at = 1")
+    expire, started, loop = plugin.store.expire, asyncio.Event(), asyncio.get_running_loop()
+
+    def slow_expire(before):
+        paths = expire(before)
+        loop.call_soon_threadsafe(started.set)
+        time.sleep(0.2)
+        return paths
+
+    monkeypatch.setattr(plugin.store, "expire", slow_expire)
+    task = asyncio.create_task(plugin.clean())
+    await started.wait()
+    task.cancel()
+    await asyncio.wait([task])
+    assert plugin.store.get(1).attachments == [] and files(plugin) == []
+
+
+async def test_latest_within_one_second(plugin):
+    red = main.User("aiocqhttp", "2", "小红")
+    for i in range(12):
+        await throw(plugin, str(i))
+    for _ in range(12):
+        event, _ = await pick(plugin)
+        assert f"编号：{plugin.store.latest(red)}\n" in event.sent[0][0].text
+    await run(plugin.reply_bottle, Event("/回漂流瓶 5 你好", user="2"))
+    await run(plugin.reply_bottle, Event("/回漂流瓶 5 你也好", user="1"))
+    assert plugin.store.latest(red) == 5
+
+
+async def test_options_after_faces_and_pictures(plugin, picture):
+    """QQ 的适配器会去掉每段文字两头的空格。"""
+    middle = [Comp.Face(id=14), Comp.Image.fromFileSystem(str(picture)), Comp.At(qq="5", name="张三")]
+    for i, component in enumerate(middle, 1):
+        chain = [Comp.Plain("/扔漂流瓶 生日快乐"), component, Comp.Plain("-t 3天 -p")]
+        assert "以后才能被捡到" in await run(plugin.throw_bottle, Event(chain=chain))
+        assert plugin.store.get(i).poke
+    assert [plugin.store.get(i).content for i in (1, 2, 3)] == ["生日快乐[表情]", "生日快乐", "生日快乐 @张三"]
+
+
+async def test_faces_are_kept_as_text(plugin):
+    face = Comp.Face(id=14)
+    assert "编号是 1" in await run(plugin.throw_bottle, Event(chain=[Comp.Plain("/扔漂流瓶 你好"), face]))
+    assert "编号是 2" in await run(plugin.throw_bottle, Event(chain=[Comp.Plain("/扔漂流瓶"), face]))
+    assert [plugin.store.get(i).content for i in (1, 2)] == ["你好[表情]", "[表情]"]
+
+
+async def test_video_as_file_where_unsupported(plugin, server):
+    reply = Comp.Reply(id=1, chain=[Comp.Video(file=f"{server}/ok")])
+    for platform, kind in (("webchat", Comp.File), ("slack", Comp.File), ("telegram", Comp.Video)):
+        await run(plugin.throw_bottle, Event(chain=[reply, Comp.Plain("/扔漂流瓶")]))
+        event, _ = await pick(plugin, platform=platform)
+        assert isinstance(event.sent[1][0], kind)
+
+
+async def test_telegram_large_files(plugin, picture, server):
+    """照片发不出去时改成文件；超过上限的说清楚，不让人反复去取。"""
+    chain = [Comp.Reply(id=1, chain=[Comp.File(name="a.zip", url=f"{server}/ok")]), Comp.Plain("/扔漂流瓶")]
+    await run(plugin.throw_bottle, Event(chain=[*chain, Comp.Image.fromFileSystem(str(picture))]))
+    plugin.store._db.execute("UPDATE attachments SET size = 60 * 1048576 WHERE kind = 'file'")
+    event = Event(user="2", platform="telegram")
+    event.fail = lambda chain: isinstance(chain[0], Comp.Image) or getattr(chain[0], "name", "") == "a.zip"
+    await run(plugin.pick_bottle, event)
+    [_, image, note] = event.sent
+    assert isinstance(image[0], Comp.File) and image[0].name.endswith(".png")
+    assert note[0].text == "a.zip 超过了 Telegram 的 50 MB 上限，发不出来"
+
+
 async def test_reply_with_auto_mention(plugin):
     await throw(plugin, "你好")
     await pick(plugin)
     quote = Comp.Reply(id=1, chain=[Comp.Plain("编号：1")])
     event = Event(chain=[quote, Comp.At(qq="555", name="张三"), Comp.Plain("/回漂流瓶 收到")], user="2")
     event.is_at_or_wake_command = False
-    assert "送给扔 1 号" in await run(plugin.quote_with_auto_mention, event)
+    assert "送给扔 1 号" in await run(plugin.missed_command, event)
     assert plugin.store.get(1).replies[0].content == "收到"
+
+
+async def test_telegram_reply_to_bot(plugin):
+    """引用机器人的消息时，适配器会在最前面加「/ 」，去掉唤醒前缀后仍然不是指令。"""
+    await throw(plugin, "你好")
+    await pick(plugin, platform="telegram")
+    quote = Comp.Reply(id=1, chain=[Comp.Plain("编号：1")], sender_id="999")
+
+    async def send(text, message_str):
+        event = Event(chain=[quote, Comp.Plain(text)], user="2", platform="telegram")
+        event.message_str = message_str
+        return event, await run(plugin.missed_command, event)
+
+    assert "回应已经送给扔 1 号" in (await send("/ /回漂流瓶 收到", "/回漂流瓶 收到"))[1]
+    # 没写前缀时 AstrBot 自己能认出来，不能重复执行
+    event, text = await send("/ 回漂流瓶 再来", "回漂流瓶 再来")
+    assert text == ""
+    await run(plugin.reply_bottle, event)
+    assert [note.content for note in plugin.store.get(1).replies] == ["收到", "再来"]
+
+
+async def test_reply_with_picture_is_refused(plugin, picture):
+    await throw(plugin, "你好")
+    await pick(plugin)
+    image = Comp.Image.fromFileSystem(str(picture))
+    event = Event(chain=[Comp.Plain("/回漂流瓶 看图"), image], user="2")
+    assert "只能是文字" in await run(plugin.reply_bottle, event)
+    # 被引用的消息里有图片不受影响
+    quote = Comp.Reply(id=1, chain=[Comp.Plain("编号：1"), image])
+    assert "送给扔 1 号" in await run(plugin.reply_bottle, Event(chain=[quote, Comp.Plain("/回漂流瓶 好看")], user="2"))
+
+
+async def test_text_cannot_mention_everyone(plugin):
+    """群友写的文字不能借机器人 @ 所有人，QQ 上原样显示。"""
+    nasty = '@everyone大家好 <@&12> <!channel> (met)all(met) <at user_id="all"></at> a@b.com'
+    await throw(plugin, nasty, platform="discord")
+    event, _ = await pick(plugin, platform="discord", user="2")
+    shown = event.sent[0][0].text
+    for part in ("@everyone", "<@&12>", "<!channel>", "(met)", "<at"):
+        assert part not in shown
+    assert "a@b.com" in shown and shown.replace("\u200b", "").count(nasty) == 1
+    assert "@here" not in await run(plugin.my_bottles, Event(user="2", platform="discord"), "")
+    await run(plugin.reply_bottle, Event("/回漂流瓶 @here 你好", user="2", platform="discord"))
+    assert "@here" not in notices(plugin)[-1][2] and "你好" in notices(plugin)[-1][2]
+    await throw(plugin, nasty)
+    assert nasty in (await pick(plugin))[0].sent[0][0].text
+
+
+async def test_telegram_text_and_pictures_are_separate(plugin, picture):
+    images = [Comp.Image.fromFileSystem(str(picture))] * 2
+    await run(plugin.throw_bottle, Event(chain=[Comp.Plain("/扔漂流瓶 你好"), *images]))
+    event = Event(user="2", platform="telegram")
+    event.fail = lambda chain: not isinstance(chain[0], Comp.Plain)
+    assert await run(plugin.pick_bottle, event) == ""
+    assert len(event.sent) == 2 and "你好" in event.sent[0][0].text and "图片 没发出来" in event.sent[1][0].text
+
+
+async def test_hints_follow_renamed_and_disabled_commands(plugin, picture, monkeypatch):
+    names = plugin._names
+    renamed = {"reply_bottle": ["回信"], "my_bottles": ["瓶子"], "throw_bottle": ["扔瓶"]}
+    monkeypatch.setattr(plugin, "_names", lambda name: [*renamed.get(name, []), *names(name)])
+    assert "/扔瓶 内容" in await run(plugin.my_bottles, Event(), "")
+    assert "发送 /扔瓶" in await run(plugin.throw_bottle, Event("/扔漂流瓶"))
+    image = Comp.Image.fromFileSystem(str(picture))
+    await run(plugin.throw_bottle, Event(chain=[Comp.Plain("/扔漂流瓶 你好"), image]))
+    event = Event(user="2")
+    event.fail = lambda chain: any(isinstance(c, Comp.Image) for c in chain)
+    await run(plugin.pick_bottle, event)
+    assert "/回信 内容" in event.sent[0][0].text and "/瓶子 1 可以再取" in event.sent[1][0].text
+    assert "/瓶子 编号" in await run(plugin.my_bottles, Event(), "")
+    await run(plugin.reply_bottle, Event("/回漂流瓶 收到", user="2"))
+    assert "/回信 内容" in notices(plugin)[-1][2]
+    # 停用的指令不再提示
+    monkeypatch.setattr(plugin, "_names", lambda name: [] if name == "reply_bottle" else names(name))
+    await throw(plugin, "第二个")
+    assert "引用这条消息" not in (await pick(plugin))[0].sent[0][0].text
+
+
+async def test_auto_mention_respects_permission(plugin):
+    """面板里把指令设成仅管理员可用后，引用的方式也不能绕过。"""
+    handler = next(
+        h
+        for h in main.star_handlers_registry.get_handlers_by_module_name(main.__name__)
+        if h.handler_name == "throw_bottle"
+    )
+    handler.event_filters.insert(0, main.PermissionTypeFilter(main.filter.PermissionType.ADMIN))
+    chain = [Comp.Reply(id=1, chain=[Comp.Plain("话")]), Comp.At(qq="5", name="张三"), Comp.Plain("/扔漂流瓶 你好")]
+    try:
+        for admin, expected in ((False, 0), (True, 1)):
+            event = Event(chain=chain)
+            event.is_at_or_wake_command = False
+            event.is_admin = lambda admin=admin: admin
+            await run(plugin.missed_command, event)
+            assert plugin.store.summary()["total"] == expected
+    finally:
+        handler.event_filters.pop(0)
+
+
+async def test_failure_after_delivery_keeps_bottle_picked(plugin, server):
+    reply = Comp.Reply(id=1, chain=[Comp.File(name="a.zip", url=f"{server}/ok")])
+    await run(plugin.throw_bottle, Event(chain=[reply, Comp.Plain("/扔漂流瓶 你好")]))
+    event = Event(user="2")
+    event.fail = lambda chain: bool(event.sent)  # 只有第一条发得出去
+    assert await run(plugin.pick_bottle, event) == ""
+    assert plugin.store.get(1).picker is not None
 
 
 # ---------- 举报、黑名单和清理 ----------
@@ -643,6 +1311,7 @@ async def test_expired_attachments(plugin, picture):
     picked = [i for i in range(1, 5) if plugin.store.get(i).picker]
     old, reported, recent = picked
     plugin.store._db.execute(f"UPDATE bottles SET picked_at = picked_at - 31 * 86400 WHERE id IN ({old}, {reported})")
+    plugin.store._db.execute("UPDATE attachments SET added_at = added_at - 32 * 86400")
     await run(plugin.report_bottle, Event(f"/举报漂流瓶 {reported}", user="2"))
     await plugin.clean()
     assert [len(plugin.store.get(i).attachments) for i in (old, reported, recent)] == [0, 1, 1]
@@ -653,16 +1322,427 @@ async def test_expired_attachments(plugin, picture):
     await plugin.web.save({"id": old, "content": "", "sender_name": "改名"}, "root")
 
 
+async def test_attachment_added_after_pick_is_kept(plugin, picture):
+    """给早就捡走的瓶子补附件，从补上时算起，不会马上被清理。"""
+    await throw(plugin, "你好")
+    await pick(plugin)
+    plugin.store._db.execute("UPDATE bottles SET picked_at = 1")
+    token = (await plugin.web.upload(Upload("a.txt", b"abc")))["token"]
+    await plugin.web.save({"id": 1, "content": "你好", "uploads": [token]}, "admin")
+    await plugin.clean()
+    assert len(plugin.store.get(1).attachments) == 1
+    plugin.store._db.execute("UPDATE attachments SET added_at = 1")
+    await plugin.clean()
+    assert plugin.store.get(1).attachments == [] and files(plugin) == []
+
+
 async def test_background_cleaning_stops(make):
     plugin = make()
     await plugin.initialize()
     await asyncio.sleep(0.05)
-    assert not plugin._cleaner.done()
+    assert not plugin._maintainer.done()
     await plugin.terminate()
-    assert plugin._cleaner.cancelled()
-    off = make(attachment_keep_days=0)
-    await off.initialize()
-    assert off._cleaner is None
+    assert plugin._maintainer.cancelled()
+
+
+# ---------- 存储桶 ----------
+
+bucket_module = sys.modules[main.BucketSettings.__module__]
+vault_module = sys.modules[main.Vault.__module__]
+
+
+class FakeS3:
+    """记录收到的文件；down 不为空时所有请求都返回这个错误码。"""
+
+    def __init__(self):
+        self.files, self.down, self.requests = {}, "", 0
+
+    async def handle(self, request):
+        self.requests += 1
+        name = request.path.removeprefix("/box/")
+        body = await request.read()
+        assert request.headers["x-amz-content-sha256"] == hashlib.sha256(body).hexdigest()
+        # 按实际收到的地址和请求头重算签名
+        signed = bucket_module.sign(
+            request.method,
+            f"http://{request.headers['Host']}{request.raw_path}",
+            {},
+            request.headers["x-amz-content-sha256"],
+            region="us-east-1",
+            access_key="id",
+            secret_key="key",
+            now=datetime.strptime(request.headers["x-amz-date"], "%Y%m%dT%H%M%SZ"),
+        )
+        assert request.headers["Authorization"] == signed["Authorization"]
+        assert request.headers["Accept-Encoding"] == "identity"
+        if self.down:
+            return web.Response(status=403, text=f"<Error><Code>{self.down}</Code></Error>")
+        if request.method == "PUT":
+            self.files[name] = body
+        elif request.method == "DELETE":
+            self.files.pop(name, None)
+            return web.Response(status=204)
+        elif name not in self.files:
+            return web.Response(status=404, text="<Error><Code>NoSuchKey</Code></Error>")
+        return web.Response(body=b"" if request.method == "PUT" else self.files[name])
+
+    def attachments(self):
+        return sorted(name for name in self.files if "backup" not in name)
+
+
+@pytest.fixture
+async def s3():
+    fake = FakeS3()
+    app = web.Application(client_max_size=10**8)
+    app.router.add_route("*", "/{name:.*}", fake.handle)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    fake.config = {
+        "enabled": True,
+        "endpoint": f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}",
+        "bucket": "box",
+        "access_key": "id",
+        "secret_key": "key",
+        "prefix": "/目录/",
+    }
+    yield fake
+    await runner.cleanup()
+
+
+async def throw_picture(plugin, picture, text="看图"):
+    await run(
+        plugin.throw_bottle, Event(chain=[Comp.Plain(f"/扔漂流瓶 {text}"), Comp.Image.fromFileSystem(str(picture))])
+    )
+
+
+async def test_bucket_round_trip(make, picture, s3):
+    plugin = make(bucket=s3.config)
+    await throw_picture(plugin, picture)
+    await plugin.vault.sync()
+    [name] = s3.attachments()
+    assert name.startswith("目录/") and s3.files[name] == PNG
+    assert any(key.startswith("目录/backup/bottles-") for key in s3.files)
+    [local] = files(plugin)  # 刚上传的本地还留着，过期后才清理
+    os.utime(plugin.folder.root / local, (1, 1))
+    await plugin.vault.sync()
+    assert files(plugin) == []
+    data = await plugin.web.bottles({})
+    assert data["summary"]["remote_files"] == 1 and data["bucket"] == {"enabled": True, "error": ""}
+    [item] = (await plugin.web.bottle({"id": 1}))["attachments"]
+    assert not item["missing"] and (await plugin.web.preview({"id": item["id"]}))["url"].startswith("data:image/png")
+    (plugin.folder.root / local).unlink()
+    event, _ = await pick(plugin)
+    # 要从桶里下载的，先发文字再发附件
+    assert [type(chain[0]) for chain in event.sent] == [Comp.Plain, Comp.Image] and files(plugin) == [local]
+    await plugin.web.delete({"ids": [1]})
+    await plugin.vault.sync()
+    assert s3.attachments() == [] and plugin.store.trash() == [] and files(plugin) == []
+
+
+async def test_bucket_outage(make, picture, s3):
+    plugin = make(bucket=s3.config)
+    s3.down = "AccessDenied"
+    await throw_picture(plugin, picture)  # 桶坏了照样能扔
+    await plugin.vault.sync()
+    assert "没有权限" in plugin.vault.error and len(files(plugin)) == 1
+    assert_no_full_stop(plugin.vault.error)
+    s3.down = ""
+    requests = s3.requests
+    await plugin.vault.sync()  # 还没到重试时间，原因继续显示
+    assert s3.requests == requests and "没有权限" in plugin.vault.error
+    plugin.vault._troubled.clear()
+    await plugin.vault.sync()
+    assert plugin.vault.error == "" and len(s3.attachments()) == 1
+    # 桶里取不出来时文字照发，提示可以重新取；真的丢了才说丢失
+    [local] = files(plugin)
+    (plugin.folder.root / local).unlink()
+    s3.down = "AccessDenied"
+    event, _ = await pick(plugin)
+    assert "丢失" not in event.sent[0][0].text and "图片 没发出来" in event.sent[1][0].text
+    await refused(plugin.web.preview({"id": 1}), "存储桶出错")
+    s3.down = ""
+    s3.files.clear()
+    event = Event(user="2")
+    await run(plugin.my_bottles, event, "1")
+    assert "图片 已经丢失" in event.sent[1][0].text and files(plugin) == []
+
+
+async def test_bucket_switched_on_later_and_off(make, picture, s3):
+    plugin = make()
+    await throw_picture(plugin, picture)
+    await plugin.vault.sync()
+    assert s3.requests == 0
+    await plugin.terminate()
+    plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
+    assert len(s3.attachments()) == 1  # 以前的附件也传上去
+    [local] = files(plugin)
+    (plugin.folder.root / local).unlink()
+    await plugin.terminate()
+    plugin = make(bucket={**s3.config, "enabled": False})
+    await throw_picture(plugin, picture, "新的")
+    await plugin.vault.sync()
+    assert len(s3.attachments()) == 1
+    event = Event()
+    await run(plugin.my_bottles, event, "1")
+    assert isinstance(event.sent[1][0], Comp.Image)  # 关掉以后，以前上传的还能读
+    await plugin.web.delete({"ids": [1]})
+    await plugin.vault.sync()
+    assert s3.attachments() == []
+
+
+async def test_bucket_upload_while_bottle_is_deleted(make, picture, s3, monkeypatch):
+    plugin = make(bucket=s3.config)
+    await throw_picture(plugin, picture)
+    put = plugin.vault._bucket.put
+
+    async def slow_put(*args):
+        await put(*args)
+        await plugin.web.delete({"ids": [1]})
+
+    monkeypatch.setattr(plugin.vault._bucket, "put", slow_put)
+    await plugin.vault.sync()
+    assert s3.attachments() == [] and plugin.store.trash() == []
+
+
+async def test_bucket_address_is_a_web_page(make, picture, server):
+    """地址填成对什么请求都返回网页的服务时，本地的附件不能删，也不能把网页当成附件。"""
+    app = web.Application()
+
+    async def page(_):
+        return web.Response(text="<html>console</html>")
+
+    app.router.add_route("*", "/{path:.*}", page)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    address = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+    settings = {"enabled": True, "endpoint": address, "bucket": "box", "access_key": "id", "secret_key": "key"}
+    plugin = make(bucket=settings)
+    await throw_picture(plugin, picture)
+    await plugin.vault.sync()
+    [item] = plugin.store.get(1).attachments
+    path = plugin.folder.path(item)
+    os.utime(path, (1, 1))
+    await plugin.vault.sync()
+    assert path.read_bytes() == PNG and "请检查接口地址" in plugin.vault.error
+    path.unlink()
+    with pytest.raises(bucket_module.BucketError):
+        await plugin.vault.fetch(item)
+    assert files(plugin) == []
+    await runner.cleanup()
+
+
+async def test_bucket_upload_with_lost_response(make, picture, s3, monkeypatch):
+    """桶已经收到、应答却断了，这时删掉瓶子也要把桶里的清理掉；没删就重新上传。"""
+    plugin = make(bucket=s3.config)
+    await throw_picture(plugin, picture)
+    await throw_picture(plugin, picture)
+    put = plugin.vault._bucket.put
+
+    async def lost(*args):
+        await put(*args)
+        raise TimeoutError
+
+    monkeypatch.setattr(plugin.vault._bucket, "put", lost)
+    await plugin.vault.sync()
+    assert len(s3.attachments()) == 2 and plugin.store.trash() == []
+    await plugin.web.delete({"ids": [1]})
+    monkeypatch.setattr(plugin.vault._bucket, "put", put)
+    plugin.vault._troubled.clear()
+    await plugin.vault.sync()
+    [item] = plugin.store.get(2).attachments
+    assert item.remote and len(s3.attachments()) == 1 and s3.attachments()[0].endswith(item.path)
+    assert plugin.store._all("SELECT * FROM trash") == []
+
+
+async def test_bucket_rejecting_some_files_does_not_block_others(make, picture, s3, monkeypatch):
+    plugin = make(bucket=s3.config)
+    for i in range(4):
+        await throw_picture(plugin, picture, str(i))
+    put, bad = plugin.vault._bucket.put, [plugin.store.get(i).attachments[0].path for i in (1, 2)]
+
+    async def picky_put(name, *args):
+        if name in bad:
+            raise bucket_module.BucketError("服务器返回 413")
+        await put(name, *args)
+
+    monkeypatch.setattr(plugin.vault._bucket, "put", picky_put)
+    await plugin.vault.sync()
+    await plugin.vault.sync()
+    assert len(s3.attachments()) == 2 and "413" in plugin.vault.error
+
+
+async def test_bucket_keeps_local_copy_until_verified(make, picture, s3):
+    plugin = make(bucket=s3.config)
+    await throw_picture(plugin, picture)
+    await plugin.vault.sync()
+    [local] = files(plugin)
+    os.utime(plugin.folder.root / local, (1, 1))
+    s3.down = "AccessDenied"
+    await plugin.vault.sync()
+    assert files(plugin) == [local] and plugin.vault.error
+    s3.down = ""
+    s3.files.clear()  # 换了桶，或桶里的被删了
+    plugin.vault._troubled.clear()
+    await plugin.vault.sync()
+    assert files(plugin) == [local]
+    await plugin.vault.sync()
+    assert len(s3.attachments()) == 1
+
+
+async def test_bucket_cache_used_during_check_is_kept(make, picture, s3, monkeypatch):
+    plugin = make(bucket=s3.config)
+    await throw_picture(plugin, picture)
+    await plugin.vault.sync()
+    [item] = plugin.store.get(1).attachments
+    os.utime(plugin.folder.path(item), (1, 1))
+    size = plugin.vault._bucket.size
+
+    async def slow_size(name):
+        await plugin.vault.fetch(item)
+        return await size(name)
+
+    monkeypatch.setattr(plugin.vault._bucket, "size", slow_size)
+    await plugin.vault.sync()
+    assert plugin.vault.local(item)
+
+
+async def test_bucket_step_failures_are_isolated(make, picture, s3, monkeypatch):
+    """磁盘写满时备份失败，不影响清理缓存，原因要显示出来。"""
+    plugin = make(bucket=s3.config)
+    await throw_picture(plugin, picture)
+
+    def full(path):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(plugin.store, "backup", full)
+    await plugin.vault.sync()
+    [local] = files(plugin)
+    os.utime(plugin.folder.root / local, (1, 1))
+    await plugin.vault.sync()
+    assert files(plugin) == [] and "disk is full" in plugin.vault.error
+
+
+async def test_bucket_backup_once_an_hour_and_overwrites(make, s3):
+    plugin = make(bucket=s3.config)
+    await throw(plugin, "a")
+    await plugin.vault.sync()
+    [(key, first)] = s3.files.items()
+    assert key.endswith(f"backup/bottles-{datetime.now().isoweekday()}.db")
+    requests = s3.requests
+    await throw(plugin, "b")
+    await plugin.vault.sync()
+    assert s3.requests == requests and plugin.vault.error == ""
+    plugin.vault._backup_at = float("-inf")
+    await plugin.vault.sync()
+    assert list(s3.files) == [key] and s3.files[key] != first
+
+
+async def test_bucket_download_while_bottle_is_deleted(make, picture, s3, monkeypatch):
+    plugin = make(bucket=s3.config)
+    await throw_picture(plugin, picture)
+    await plugin.vault.sync()
+    [item] = plugin.store.get(1).attachments
+    plugin.folder.path(item).unlink()
+    get = plugin.vault._bucket.get
+
+    async def slow_get(*args):
+        await plugin.web.delete({"ids": [1]})
+        return await get(*args)
+
+    monkeypatch.setattr(plugin.vault._bucket, "get", slow_get)
+    assert await plugin.vault.fetch(item) is None
+    assert files(plugin) == []
+
+
+async def test_bucket_backup_can_be_restored(make, s3, tmp_path):
+    plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
+    assert s3.files == {}  # 没有瓶子时不备份，免得盖掉以前的
+    await throw(plugin, "重要")
+    await plugin.vault.sync()
+    [content] = s3.files.values()
+    (tmp_path / "restored.db").write_bytes(content)
+    db = sqlite3.connect(tmp_path / "restored.db")
+    assert db.execute("SELECT content FROM bottles").fetchall() == [("重要",)]
+    db.close()
+
+
+async def test_incomplete_bucket_settings(make, picture):
+    plugin = make(bucket={"enabled": True, "endpoint": "https://x.com", "bucket": "b"})
+    assert not plugin.vault.enabled and "Access Key、Secret Key" in plugin.vault.error
+    await throw_picture(plugin, picture)
+    await plugin.vault.sync()
+    assert len(files(plugin)) == 1 and "还没有填" in plugin.vault.error
+
+
+def test_signature_matches_aws_example():
+    """AWS 文档 Signature V4 里 PUT Object 的例子。"""
+    signed = bucket_module.sign(
+        "PUT",
+        "https://examplebucket.s3.amazonaws.com/test%24file.text",
+        {"Date": "Fri, 24 May 2013 00:00:00 GMT", "x-amz-storage-class": "REDUCED_REDUNDANCY"},
+        "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072",
+        region="us-east-1",
+        access_key="AKIAIOSFODNN7EXAMPLE",
+        secret_key="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        now=datetime(2013, 5, 24, tzinfo=UTC),
+    )
+    assert signed["Authorization"].endswith("98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd")
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "region", "base"),
+    [
+        ("https://s3.us-west-2.amazonaws.com", "us-west-2", "https://box.s3.us-west-2.amazonaws.com"),
+        ("https://s3.amazonaws.com", "us-east-1", "https://box.s3.amazonaws.com"),
+        (
+            "https://s3.dualstack.eu-west-1.amazonaws.com",
+            "eu-west-1",
+            "https://box.s3.dualstack.eu-west-1.amazonaws.com",
+        ),
+        ("abc.r2.cloudflarestorage.com", "auto", "https://box.abc.r2.cloudflarestorage.com"),
+        ("https://abc.eu.r2.cloudflarestorage.com/", "auto", "https://box.abc.eu.r2.cloudflarestorage.com"),
+        ("https://storage.googleapis.com", "auto", "https://box.storage.googleapis.com"),
+        ("https://s3.us-west-004.backblazeb2.com", "us-west-004", "https://box.s3.us-west-004.backblazeb2.com"),
+        ("https://s3.eu-central-1.wasabisys.com", "eu-central-1", "https://box.s3.eu-central-1.wasabisys.com"),
+        ("https://nyc3.digitaloceanspaces.com", "us-east-1", "https://box.nyc3.digitaloceanspaces.com"),
+        ("https://s3.fr-par.scw.cloud", "fr-par", "https://box.s3.fr-par.scw.cloud"),
+        ("https://s3.gra.io.cloud.ovh.net", "gra", "https://box.s3.gra.io.cloud.ovh.net"),
+        ("https://sos-ch-gva-2.exo.io", "ch-gva-2", "https://box.sos-ch-gva-2.exo.io"),
+        (
+            "https://s3.oss-ap-southeast-1.aliyuncs.com",
+            "ap-southeast-1",
+            "https://box.s3.oss-ap-southeast-1.aliyuncs.com",
+        ),
+        ("https://cos.ap-guangzhou.myqcloud.com", "ap-guangzhou", "https://box.cos.ap-guangzhou.myqcloud.com"),
+        ("https://box.cos.ap-guangzhou.myqcloud.com", "ap-guangzhou", "https://box.cos.ap-guangzhou.myqcloud.com"),
+        ("https://obs.cn-north-4.myhuaweicloud.com", "cn-north-4", "https://box.obs.cn-north-4.myhuaweicloud.com"),
+        ("https://tos-s3-cn-beijing.volces.com", "cn-beijing", "https://box.tos-s3-cn-beijing.volces.com"),
+        ("https://s3-cn-east-1.qiniucs.com", "cn-east-1", "https://box.s3-cn-east-1.qiniucs.com"),
+        ("https://s3.bj.bcebos.com", "bj", "https://box.s3.bj.bcebos.com"),
+        (
+            "https://ns.compat.objectstorage.us-ashburn-1.oraclecloud.com",
+            "us-ashburn-1",
+            "https://ns.compat.objectstorage.us-ashburn-1.oraclecloud.com/box",
+        ),
+        ("https://ref.supabase.co/storage/v1/s3", "us-east-1", "https://ref.supabase.co/storage/v1/s3/box"),
+        ("http://192.168.1.5:9000", "us-east-1", "http://192.168.1.5:9000/box"),
+        ("http://minio:9000", "us-east-1", "http://minio:9000/box"),
+        ("https://acc.blob.core.windows.net", "us-east-1", "https://acc.blob.core.windows.net/box"),
+    ],
+)
+def test_bucket_addresses(endpoint, region, base):
+    config = {"endpoint": endpoint, "bucket": "box", "access_key": "a", "secret_key": "b"}
+    settings = main.BucketSettings.read(config)
+    assert settings.problem() == ""
+    client = main.connect(settings)
+    assert (client._region, client._base + client._path) == (region, base)
+    assert isinstance(client, bucket_module.AzureBucket) == ("windows.net" in endpoint)
 
 
 # ---------- 排行 ----------
@@ -789,6 +1869,20 @@ async def test_web_create_and_edit(plugin):
     assert "来自：船长" in event.sent[0][0].text
 
 
+async def test_webp_is_an_image(plugin):
+    """各系统自带的类型表不同，WebP 和 FLAC 不能靠它认。"""
+    output = io.BytesIO()
+    PILImage.new("RGB", (2, 2)).save(output, "WEBP")
+    photo = await plugin.web.upload(Upload("a.webp", output.getvalue()))
+    music = await plugin.web.upload(Upload("b.flac", b"x"))
+    created = await plugin.web.save({"uploads": [photo["token"], music["token"]]}, "root")
+    items = (await plugin.web.bottle({"id": created["id"]}))["attachments"]
+    assert [(x["kind"], x["type"], x["previewable"]) for x in items] == [
+        ("image", "image", True),
+        ("file", "audio", True),
+    ]
+
+
 async def test_web_limits(make):
     plugin = make(max_text_length=5, max_images=1, max_file_size_mb=1, max_storage_mb=1)
     web = plugin.web
@@ -801,7 +1895,7 @@ async def test_web_limits(make):
     await refused(web.upload(Upload("b.bin", b"x" * 700000)), "满了")
     assert len(files(plugin)) == 3
     # 过期的暂存附件在下次上传时清掉
-    web._staged = {token: (item, at - 4000) for token, (item, at) in web._staged.items()}
+    web._staged = {token: (item, at - 90000) for token, (item, at) in web._staged.items()}
     await web.upload(Upload("c.bin", b"x"))
     assert len(files(plugin)) == 1
     # 上限调小以前的瓶子，内容没动时照样能改别的
@@ -810,6 +1904,30 @@ async def test_web_limits(make):
     )
     await web.save({"id": old, "content": "一二三四五六", "sender_name": "新名字"}, "root")
     await refused(web.save({"id": old, "content": "一二三四五六七"}, "root"), "最多 5 字")
+
+
+async def test_web_save_checks_storage_again(make):
+    """上传之后空间被别的瓶子占满，保存时也要拦住。"""
+    plugin = make(max_storage_mb=1)
+    first, second = [(await plugin.web.upload(Upload("a.bin", b"x" * 500000)))["token"] for _ in range(2)]
+    await plugin.web.save({"uploads": [first]}, "admin")
+    plugin.store._db.execute("UPDATE attachments SET size = 900000")
+    await refused(plugin.web.save({"uploads": [second]}, "admin"), "满了")
+    plugin.store._db.execute("UPDATE attachments SET size = 1")
+    await plugin.web.save({"uploads": [second]}, "admin")
+
+
+async def test_web_repeated_save(make):
+    """同一个新建请求同时到两次，只成功一个，附件不能被另一个删掉。"""
+    plugin = make(group_isolation=True)
+    await throw(plugin, "占个群")
+    [scope] = plugin.store.summary()["scopes"]
+    token = (await plugin.web.upload(Upload("a.txt", b"abc")))["token"]
+    body = {"content": "你好", "uploads": [token], "scope": scope["scope"]}
+    results = await asyncio.gather(*(plugin.web.save(body, "admin") for _ in range(2)), return_exceptions=True)
+    assert sorted(type(r).__name__ for r in results) == ["WebError", "dict"]
+    [item] = plugin.store.get(2).attachments
+    assert plugin.folder.path(item).read_bytes() == b"abc"
 
 
 async def test_web_release_and_delete_many(plugin):
@@ -876,7 +1994,7 @@ async def test_upgrade_from_first_version(make, tmp_path):
     event, _ = await pick(plugin)
     assert "旧瓶子" in event.sent[0][0].text
     assert notices(plugin) == []  # 旧瓶子没有记录会话，通知不了
-    assert "没能马上送到" in await run(plugin.reply_bottle, Event("/回漂流瓶 你好", user="2"))
+    assert "不一定会收到提醒" in await run(plugin.reply_bottle, Event("/回漂流瓶 你好", user="2"))
 
 
 async def test_data_survives_reload(make):

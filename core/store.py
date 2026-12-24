@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -87,6 +88,19 @@ CREATE TABLE usage (
     PRIMARY KEY (platform, user_id, action)
 );
 """,
+    """
+ALTER TABLE attachments ADD COLUMN remote INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE attachments ADD COLUMN added_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE bottles ADD COLUMN picked_order INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE replies ADD COLUMN sent_order INTEGER NOT NULL DEFAULT 0;
+UPDATE bottles SET picked_order = COALESCE(picked_at, 0) * 1000000000;
+UPDATE replies SET sent_order = created_at * 1000000000;
+CREATE TABLE trash (path TEXT PRIMARY KEY);
+CREATE TRIGGER trash_remote AFTER DELETE ON attachments WHEN OLD.remote = 1
+BEGIN
+    INSERT OR IGNORE INTO trash (path) VALUES (OLD.path);
+END;
+""",
 )
 
 PANEL = "webui"  # 从管理页面扔的瓶子，sender 的平台
@@ -137,6 +151,7 @@ class Attachment:
     mime: str
     size: int
     id: int = 0
+    remote: bool = False  # 已经上传到存储桶
 
 
 @dataclass
@@ -168,11 +183,28 @@ class Bottle:
         return self.picked_at is None and self.open_at > time.time()
 
 
+async def settle[T](write: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+    """在线程里写数据库，任务中途被取消也等它写完并返回结果，取消留到下一个 await 再生效。
+
+    线程停不下来，直接取消会分不清到底有没有写进去。
+    """
+    task, cancelled = asyncio.ensure_future(asyncio.to_thread(write, *args, **kwargs)), False
+    while not task.done():
+        try:
+            await asyncio.wait([task])  # 只等待，取消不会传给 task；可能被取消不止一次
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled and (current := asyncio.current_task()):  # 写入出错时也不能把取消弄丢，否则停不下来
+        current.cancel()
+    return task.result()
+
+
 class BottleStore:
     def __init__(self, path: Path) -> None:
         self._lock = threading.RLock()
         self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
+        self._last_order = 0
         self._db.execute("PRAGMA foreign_keys = ON")
         self._db.execute("PRAGMA journal_mode = WAL")
         version = self._db.execute("PRAGMA user_version").fetchone()[0]
@@ -196,6 +228,11 @@ class BottleStore:
                 self._db.execute("ROLLBACK")
                 raise
             self._db.execute("COMMIT")
+
+    def _order(self) -> int:
+        """越来越大的序号，用来分清同一秒内捡瓶子和收到回应的先后；在 _write 里调用。"""
+        self._last_order = max(self._last_order + 1, time.time_ns())
+        return self._last_order
 
     def _all(self, sql: str, params: Any = ()) -> list[sqlite3.Row]:
         with self._lock:
@@ -265,23 +302,39 @@ class BottleStore:
                 return None
             db.execute(
                 "UPDATE bottles SET picker_platform = ?, picker_id = ?, picker_name = ?, picked_scope = ?,"
-                " picked_scope_name = ?, picked_at = ?, picked_origin = ? WHERE id = ?",
-                (picker.platform, picker.id, picker.name, place.scope, place.name, int(time.time()), origin, row["id"]),
+                " picked_scope_name = ?, picked_at = ?, picked_origin = ?, picked_order = ? WHERE id = ?",
+                (
+                    picker.platform,
+                    picker.id,
+                    picker.name,
+                    place.scope,
+                    place.name,
+                    int(time.time()),
+                    origin,
+                    self._order(),
+                    row["id"],
+                ),
             )
         return self.get(row["id"])
 
+    def unpick(self, bottle: Bottle) -> bool:
+        """这次捡起没送到时放回海里；期间已经回应过，或被管理员放回后换人捡到的不动，返回 False。"""
+        picker = bottle.picker
+        assert picker
+        with self._write() as db:
+            mine = db.execute(
+                "SELECT 1 FROM bottles WHERE id = ? AND picker_platform = ? AND picker_id = ? AND picked_at = ?"
+                " AND id NOT IN (SELECT bottle_id FROM replies)",
+                (bottle.id, picker.platform, picker.id, bottle.picked_at),
+            ).fetchone()
+            if mine:
+                _release(db, (bottle.id,))
+        return mine is not None
+
     def release(self, *bottle_ids: int) -> int:
         """把捡走的瓶子放回海里，返回放回了几个。上一个人的回应和举报一起清掉，不给下一个人看到。"""
-        marks = _marks(bottle_ids)
         with self._write() as db:
-            for table in ("replies", "reports"):
-                db.execute(f"DELETE FROM {table} WHERE bottle_id IN ({marks})", bottle_ids)
-            return db.execute(
-                "UPDATE bottles SET picker_platform = NULL, picker_id = NULL, picker_name = NULL, picked_scope = NULL,"
-                " picked_scope_name = NULL, picked_at = NULL, picked_origin = ''"
-                f" WHERE picked_at IS NOT NULL AND id IN ({marks})",
-                bottle_ids,
-            ).rowcount
+            return _release(db, bottle_ids)
 
     # ---------- 修改 ----------
 
@@ -299,7 +352,8 @@ class BottleStore:
         """修改瓶子，附件只保留 keep 里的并加上 added；返回要清理的附件路径，瓶子不存在时返回 None。"""
         with self._write() as db:
             if not db.execute(
-                "UPDATE bottles SET content = ?, sender_name = ?, poke = ?, open_at = ? WHERE id = ?",
+                "UPDATE bottles SET content = ?, sender_name = ?, poke = ?,"
+                " open_at = CASE WHEN picked_at IS NULL THEN ? ELSE open_at END WHERE id = ?",
                 (content, sender_name, int(poke), open_at, bottle_id),
             ).rowcount:
                 return None
@@ -320,11 +374,14 @@ class BottleStore:
         return count, [row["path"] for row in rows]
 
     def expire(self, before: int) -> list[str]:
-        """清理 before 之前捡走的瓶子的附件，返回要删除的路径；被举报的留着给管理员看。"""
+        """清理 before 之前捡走的瓶子的附件，返回要删除的路径。
+
+        捡走以后才补上的附件从补上时算起；被举报的留着给管理员看。
+        """
         with self._write() as db:
             rows = db.execute(
                 "SELECT a.id, a.bottle_id, a.path FROM attachments a JOIN bottles b ON b.id = a.bottle_id"
-                " WHERE b.picked_at < ? AND b.id NOT IN (SELECT bottle_id FROM reports)",
+                " WHERE MAX(b.picked_at, a.added_at) < ? AND b.id NOT IN (SELECT bottle_id FROM reports)",
                 (before,),
             ).fetchall()
             db.executemany("DELETE FROM attachments WHERE id = ?", [(row["id"],) for row in rows])
@@ -335,9 +392,18 @@ class BottleStore:
 
     # ---------- 回应、举报和黑名单 ----------
 
-    def add_reply(self, bottle_id: int, author: User, content: str, max_pending: int) -> bool:
-        """保存一条回应；对方一直没回、已经连发 max_pending 条时返回 False。"""
+    def add_reply(self, bottle: Bottle, author: User, content: str, max_pending: int) -> bool | None:
+        """保存一条回应；对方一直没回、已经连发 max_pending 条时返回 False，瓶子已经放回海里或删掉时返回 None。"""
+        bottle_id, picker = bottle.id, bottle.picker
         with self._write() as db:
+            if (
+                picker is None
+                or not db.execute(
+                    "SELECT 1 FROM bottles WHERE id = ? AND picker_platform = ? AND picker_id = ? AND picked_at = ?",
+                    (bottle_id, picker.platform, picker.id, bottle.picked_at),
+                ).fetchone()
+            ):
+                return None
             recent = db.execute(
                 "SELECT platform, user_id FROM replies WHERE bottle_id = ? ORDER BY id DESC LIMIT ?",
                 (bottle_id, max_pending),
@@ -346,29 +412,33 @@ class BottleStore:
             if len(mine) >= max_pending:
                 return False
             db.execute(
-                "INSERT INTO replies (bottle_id, platform, user_id, name, content, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (bottle_id, author.platform, author.id, author.name, content, int(time.time())),
+                "INSERT INTO replies (bottle_id, platform, user_id, name, content, created_at, sent_order)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (bottle_id, author.platform, author.id, author.name, content, int(time.time()), self._order()),
             )
         return True
 
     def latest(self, user: User) -> int | None:
         """最近捡到的，或最近收到回应的瓶子编号。"""
         rows = self._all(
-            "SELECT id, picked_at AS at FROM bottles WHERE picker_platform = :platform AND picker_id = :id"
-            " UNION ALL SELECT b.id, r.created_at FROM replies r JOIN bottles b ON b.id = r.bottle_id"
+            "SELECT id, picked_order AS at FROM bottles WHERE picker_platform = :platform AND picker_id = :id"
+            " UNION ALL SELECT b.id, r.sent_order FROM replies r JOIN bottles b ON b.id = r.bottle_id"
             " WHERE NOT (r.platform = :platform AND r.user_id = :id)"
             " AND ((b.sender_platform = :platform AND b.sender_id = :id)"
-            " OR (b.picker_platform = :platform AND b.picker_id = :id)) ORDER BY at DESC, id DESC LIMIT 1",
+            " OR (b.picker_platform = :platform AND b.picker_id = :id)) ORDER BY at DESC LIMIT 1",
             {"platform": user.platform, "id": user.id},
         )
         return rows[0]["id"] if rows else None
 
-    def report(self, bottle_id: int, user: User, reason: str) -> None:
+    def report(self, bottle_id: int, user: User, reason: str) -> bool:
+        """记下举报；瓶子已经被删掉时返回 False。"""
         with self._write() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO reports (bottle_id, platform, user_id, name, content, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (bottle_id, user.platform, user.id, user.name, reason, int(time.time())),
+            return bool(
+                db.execute(
+                    "INSERT OR REPLACE INTO reports (bottle_id, platform, user_id, name, content, created_at)"
+                    " SELECT id, ?, ?, ?, ?, ? FROM bottles WHERE id = ?",
+                    (user.platform, user.id, user.name, reason, int(time.time()), bottle_id),
+                ).rowcount
             )
 
     def dismiss(self, bottle_id: int) -> int:
@@ -392,6 +462,68 @@ class BottleStore:
 
     def banned(self, user: User) -> bool:
         return bool(self._all("SELECT 1 FROM bans WHERE platform = ? AND user_id = ?", (user.platform, user.id)))
+
+    # ---------- 存储桶 ----------
+
+    def local_attachments(self) -> list[Attachment]:
+        """还没上传到存储桶的附件。"""
+        return [_attachment(row) for row in self._all("SELECT * FROM attachments WHERE remote = 0 ORDER BY id")]
+
+    def remote_paths(self) -> list[str]:
+        return [row["path"] for row in self._all("SELECT path FROM attachments WHERE remote = 1")]
+
+    def mark_uploading(self, path: str) -> None:
+        """上传前先列入待删除：桶已经收到、结果却没传回来时，瓶子删掉后也能清理干净。"""
+        with self._write() as db:
+            db.execute("INSERT OR IGNORE INTO trash (path) VALUES (?)", (path,))
+
+    def mark_remote(self, path: str) -> bool:
+        """记下附件已经上传；上传期间瓶子被删了返回 False，桶里的留在待删除里。"""
+        with self._write() as db:
+            if not db.execute("UPDATE attachments SET remote = 1 WHERE path = ?", (path,)).rowcount:
+                return False
+            db.execute("DELETE FROM trash WHERE path = ?", (path,))
+        return True
+
+    def mark_local(self, path: str) -> None:
+        """桶里的文件不见了，改回本地，等着重新上传。"""
+        with self._write() as db:
+            db.execute("UPDATE attachments SET remote = 0 WHERE path = ?", (path,))
+
+    def has_attachment(self, path: str) -> bool:
+        return bool(self._all("SELECT 1 FROM attachments WHERE path = ?", (path,)))
+
+    def trash(self) -> list[str]:
+        """桶里等着删除的附件，不含还要接着上传的。"""
+        rows = self._all("SELECT path FROM trash WHERE path NOT IN (SELECT path FROM attachments)")
+        return [row["path"] for row in rows]
+
+    def forget(self, path: str) -> None:
+        with self._write() as db:
+            db.execute("DELETE FROM trash WHERE path = ?", (path,))
+
+    @property
+    def version(self) -> int:
+        """数据每次改动都会变大，用来判断要不要重新备份。"""
+        return self._db.total_changes
+
+    def unknown(self, paths: Sequence[str]) -> list[str]:
+        """这些文件里没有附件记录的；数据库是空的时不判断，可能只是数据库丢了。"""
+        if not paths or not self.has_bottles():
+            return []
+        known = {row["path"] for row in self._all("SELECT path FROM attachments")}
+        return [path for path in paths if path not in known]
+
+    def has_bottles(self) -> bool:
+        return bool(self._all("SELECT 1 FROM bottles LIMIT 1"))
+
+    def backup(self, path: Path) -> None:
+        target = sqlite3.connect(path)
+        try:
+            with self._lock:
+                self._db.backup(target)
+        finally:
+            target.close()
 
     # ---------- 次数和冷却 ----------
 
@@ -528,7 +660,10 @@ class BottleStore:
             " FROM bottles",
             (int(time.time()),),
         )[0]
-        files = self._all("SELECT COUNT(*) AS count, COALESCE(SUM(size), 0) AS size FROM attachments")[0]
+        files = self._all(
+            "SELECT COUNT(*) AS count, COALESCE(SUM(size), 0) AS size,"
+            " COALESCE(SUM(remote), 0) AS remote FROM attachments"
+        )[0]
         # MAX(id) 让 SQLite 取最新一条的群名，群改名后显示新名字
         scopes = self._all(
             "SELECT scope, scope_name, COUNT(*) AS count, MAX(id) FROM bottles GROUP BY scope ORDER BY count DESC, scope"
@@ -542,6 +677,7 @@ class BottleStore:
             "banned": row["banned"],
             "average_seconds": None if row["average"] is None else round(row["average"]),
             "files": files["count"],
+            "remote_files": files["remote"],
             "bytes": files["size"],
             "scopes": [{"scope": r["scope"], "name": r["scope_name"], "count": r["count"]} for r in scopes],
         }
@@ -558,15 +694,27 @@ def _marks(values: Sequence[int]) -> str:
     return ",".join("?" * len(values))
 
 
+def _release(db: sqlite3.Connection, bottle_ids: Sequence[int]) -> int:
+    marks = _marks(bottle_ids)
+    for table in ("replies", "reports"):
+        db.execute(f"DELETE FROM {table} WHERE bottle_id IN ({marks})", bottle_ids)
+    return db.execute(
+        "UPDATE bottles SET picker_platform = NULL, picker_id = NULL, picker_name = NULL, picked_scope = NULL,"
+        " picked_scope_name = NULL, picked_at = NULL, picked_origin = ''"
+        f" WHERE picked_at IS NOT NULL AND id IN ({marks})",
+        bottle_ids,
+    ).rowcount
+
+
 def _attach(db: sqlite3.Connection, bottle_id: int, attachments: Sequence[Attachment]) -> None:
     db.executemany(
-        "INSERT INTO attachments (bottle_id, kind, name, path, mime, size) VALUES (?, ?, ?, ?, ?, ?)",
-        [(bottle_id, a.kind, a.name, a.path, a.mime, a.size) for a in attachments],
+        "INSERT INTO attachments (bottle_id, kind, name, path, mime, size, added_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [(bottle_id, a.kind, a.name, a.path, a.mime, a.size, int(time.time())) for a in attachments],
     )
 
 
 def _attachment(row: sqlite3.Row) -> Attachment:
-    return Attachment(row["kind"], row["name"], row["path"], row["mime"], row["size"], row["id"])
+    return Attachment(row["kind"], row["name"], row["path"], row["mime"], row["size"], row["id"], bool(row["remote"]))
 
 
 def _note(row: sqlite3.Row) -> Note:

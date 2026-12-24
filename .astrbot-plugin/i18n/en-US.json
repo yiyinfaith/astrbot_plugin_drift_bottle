@@ -1,8 +1,8 @@
 {
   "metadata": {
-    "display_name": "Drift Bottle",
+    "display_name": "Drift Bottle: Sea Finds",
     "short_desc": "Throw and pick up drift bottles with text, images or any file, plus an admin page",
-    "desc": "Throw a drift bottle and let another member pick it up at random. Bottles hold text and images, or any quoted file such as videos and archives. Reply to whoever threw the bottle, or throw a timed one. All groups share one sea by default, with optional per-group isolation. Everything is stored locally, and the plugin page lets you create, edit and delete bottles, handle reports, and shows which ones are still floating, who picked the others up and how long they drifted"
+    "desc": "Throw a drift bottle and let another member pick it up at random. Bottles hold text and images, or any quoted file such as videos and archives. Reply to whoever threw the bottle, or throw a timed one. All groups share one sea by default, with optional per-group isolation. Everything is stored locally by default, with optional S3-compatible or Azure Blob storage for files. The plugin page lets you create, edit and delete bottles, handle reports, and shows which ones are still floating, who picked the others up and how long they drifted"
   },
   "views": {
     "dashboard": {

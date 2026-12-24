@@ -90,7 +90,7 @@ async function load() {
   }
 }
 
-function renderSummary({ summary, isolated }) {
+function renderSummary({ summary, isolated, bucket }) {
   for (const node of document.querySelectorAll("[data-count]")) node.textContent = summary[node.dataset.count];
   $("metric-floating").textContent = summary.floating;
   $("metric-sealed").textContent = summary.sealed ? `其中 ${summary.sealed} 个还没到时间` : "等着被捡走";
@@ -98,7 +98,11 @@ function renderSummary({ summary, isolated }) {
   $("metric-rate").textContent = summary.total ? `占全部的 ${Math.round((summary.picked / summary.total) * 100)}%` : "还没有漂流瓶";
   $("metric-average").textContent = summary.average_seconds === null ? "—" : duration(summary.average_seconds);
   $("metric-size").textContent = size(summary.bytes);
-  $("metric-files").textContent = `${summary.files} 个附件`;
+  $("metric-files").textContent = bucket.enabled || summary.remote_files
+    ? `${summary.files} 个附件，${summary.remote_files} 个在存储桶`
+    : `${summary.files} 个附件`;
+  $("bucket-error").textContent = bucket.error ? `存储桶出错：${bucket.error}` : "";
+  $("bucket-error").classList.toggle("hidden", !bucket.error);
   $("sea-mode").textContent = isolated ? "群隔离已打开：每个群只能捡到本群的瓶子" : "所有群共享漂流瓶，可在插件配置里打开群隔离";
 
   const options = [el("option", { value: "" }, "全部群聊和私聊")];
@@ -210,7 +214,7 @@ function thread(bottle) {
         send.disabled = true;
         try {
           const { sent } = await bridge.apiPost("reply", { id: bottle.id, content: input.value });
-          notify(sent ? "回应已经送到" : "回应已经保存，但没能马上送到，对方查看这个瓶子时能看到", sent ? "success" : "");
+          notify(sent ? "回应已经送到" : "回应已经保存，对方不一定会收到提醒，查看这个瓶子时能看到", sent ? "success" : "");
           await reload();
         } catch (error) {
           notify(error.message || "发送失败", "error"); // 留着写好的内容

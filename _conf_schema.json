@@ -70,28 +70,100 @@
     "hint": "漂流瓶被捡走超过这么多天后，自动删除里面的图片和文件，只保留文字。还在漂的和被举报的不会清理。填 0 不自动清理",
     "default": 30
   },
-  "junk_chance": {
-    "type": "int",
-    "description": "捞到杂物的概率（%）",
-    "hint": "捡漂流瓶时有多大概率捞到下面的趣味内容，而不是漂流瓶。捞到杂物也算捡了一次，填 0 关闭",
-    "default": 0
+  "junk_probability": {
+    "type": "float",
+    "description": "捞到杂物的概率",
+    "hint": "捡漂流瓶时有多大概率捞到下面的趣味内容，而不是漂流瓶，0.1 代表 10%。捞到杂物也算捡了一次，填 0 关闭",
+    "default": 0.1,
+    "slider": {
+      "min": 0,
+      "max": 1,
+      "step": 0.01
+    }
   },
-  "junk_texts": {
+  "junk_messages": {
     "type": "list",
     "description": "杂物内容",
-    "hint": "捞到杂物时随机显示其中一条",
+    "hint": "捞到杂物时随机显示其中一条，可以自己增删",
     "default": [
-      "🥾 捞上来一只旧靴子，里面还住着一只寄居蟹",
-      "🌿 捞上来一团海草，湿漉漉的",
+      "🥾 捞上来一只旧靴子，里面还住着一只寄居蟹，它看起来不想搬家",
+      "🌿 捞上来一团海草，湿漉漉的，拿回去煮汤吧",
       "🍶 捞到一个空瓶子，里面只有一点海风",
       "🐟 一条小鱼跳上来看了看你，又游走了",
-      "🐚 捞到一枚贝壳，放在耳边能听见海浪声"
+      "🐚 捞到一枚贝壳，放在耳边能听见海浪声",
+      "🐙 一只章鱼抱住了你的网，和你拔了半天河，最后它赢了",
+      "🦀 一只螃蟹夹住了你的手指，今天不宜捞瓶子",
+      "🗺️ 捞到半张藏宝图，可惜画着宝藏的那一半不见了",
+      "🧦 捞到一只袜子，另一只大概还在洗衣机里",
+      "🐢 一只海龟慢悠悠地路过，说它也在等一个漂流瓶",
+      "⭐ 捞到一颗海星，对着它许个愿再放回去吧",
+      "🌊 一个浪头打过来，你捞到了满满一网海水"
     ]
+  },
+  "bucket": {
+    "type": "object",
+    "description": "第三方存储桶",
+    "hint": "打开后附件存到存储桶，本地只留最近用过的。支持所有 S3 兼容的服务（AWS S3、Cloudflare R2、Google Cloud Storage、Backblaze B2、DigitalOcean、Wasabi、阿里云、腾讯云、华为云、MinIO 等）和 Azure Blob，各家的填法见 README",
+    "items": {
+      "enabled": {
+        "type": "bool",
+        "description": "启用存储桶",
+        "hint": "关闭时附件存在本地。打开后，以前存在本地的附件也会自动上传，并且每天备份一次漂流瓶数据库。关闭后已经上传的仍然可以读取，请不要清空下面的配置",
+        "default": false
+      },
+      "endpoint": {
+        "type": "string",
+        "description": "接口地址（Endpoint）",
+        "hint": "在服务商控制台里查看 S3 兼容的地址，不带桶名，例如 https://s3.us-west-2.amazonaws.com、https://<账户 ID>.r2.cloudflarestorage.com、https://s3.oss-cn-hangzhou.aliyuncs.com",
+        "default": ""
+      },
+      "bucket": {
+        "type": "string",
+        "description": "桶名（Bucket）",
+        "hint": "桶设为私有就可以。腾讯云要带上 APPID，Azure 填容器名",
+        "default": ""
+      },
+      "access_key": {
+        "type": "string",
+        "description": "Access Key",
+        "hint": "有的服务商叫 AccessKey ID 或 SecretId，Azure 填存储账户名。建议单独创建一个只能读写这个桶的密钥",
+        "default": ""
+      },
+      "secret_key": {
+        "type": "string",
+        "description": "Secret Key",
+        "hint": "有的服务商叫 AccessKey Secret 或 SecretKey，Azure 填账户密钥",
+        "default": ""
+      },
+      "region": {
+        "type": "string",
+        "description": "地域（Region）",
+        "hint": "留空时自动识别，识别不对再填，例如 us-west-2",
+        "default": ""
+      },
+      "prefix": {
+        "type": "string",
+        "description": "存放目录",
+        "hint": "文件放在桶里的哪个目录下。几个 AstrBot 共用一个桶时要填不同的目录",
+        "default": "drift_bottle"
+      },
+      "addressing": {
+        "type": "string",
+        "description": "桶名的位置",
+        "hint": "一般选自动。自建服务用域名访问失败时，选「桶名在路径里」",
+        "options": [
+          "自动",
+          "桶名在域名里",
+          "桶名在路径里"
+        ],
+        "default": "自动"
+      }
+    }
   },
   "help_text": {
     "type": "text",
     "description": "帮助内容",
-    "hint": "发送「漂流瓶帮助」时显示的内容，清空后恢复默认。可用的占位符：{prefix} 指令前缀，{max_images} 图片数量上限，{max_file_size} 单个文件大小上限，{limits} 每天的次数限制，{sea} 说明漂流瓶是所有群共享还是只在本群",
-    "default": "🍾 漂流瓶帮助菜单\n{prefix}扔漂流瓶 内容：扔出一个漂流瓶，可以和图片一起发\n{prefix}捡漂流瓶：随机捡一个别人扔的漂流瓶\n{prefix}回漂流瓶 内容：引用捡到的瓶子发送，把话带给扔它的人，对方也能接着回\n{prefix}我的漂流瓶：查看自己扔出和捡到的漂流瓶\n{prefix}我的漂流瓶 编号：查看其中一个的完整内容和回应\n{prefix}剩余漂流瓶：查看还有多少漂流瓶没被捡走\n{prefix}漂流瓶排行：看看谁扔得多、谁捡得多、哪个瓶子漂得最久\n{prefix}举报漂流瓶 原因：引用不合适的瓶子发送，交给管理员处理\n\n想装图片、视频、压缩包等文件，先把它发出来，再引用那条消息发送 {prefix}扔漂流瓶\n每个瓶子最多 {max_images} 张图片，单个文件最大 {max_file_size} MB\n内容末尾加上 -p，捡到的人会被戳一戳（仅 QQ）\n内容末尾加上 -t 3天，瓶子 3 天后才能被捡到，也可以写 -t 12小时 或 -t 2027-01-01\n{limits}\n{sea}"
+    "hint": "发送「漂流瓶帮助」时显示的内容，清空后恢复默认。可用的占位符：{prefix} 指令前缀，{max_images} 图片数量上限，{max_file_size} 单个文件大小上限，{limits} 每天的次数限制，{date} 示例日期（明年元旦），{sea} 说明漂流瓶是所有群共享还是只在本群",
+    "default": "🍾 漂流瓶帮助菜单\n{prefix}扔漂流瓶 内容：扔出一个漂流瓶，可以和图片一起发\n{prefix}捡漂流瓶：随机捡一个别人扔的漂流瓶\n{prefix}回漂流瓶 内容：引用捡到的瓶子发送，把话带给扔它的人，对方也能接着回\n{prefix}我的漂流瓶：查看自己扔出和捡到的漂流瓶\n{prefix}我的漂流瓶 编号：查看其中一个的完整内容和回应\n{prefix}剩余漂流瓶：查看还有多少漂流瓶没被捡走\n{prefix}漂流瓶排行榜：看看谁扔得多、谁捡得多、哪个瓶子漂得最久\n{prefix}举报漂流瓶 原因：引用不合适的瓶子发送，交给管理员处理\n\n想装图片、视频、压缩包等文件，先把它发出来，再引用那条消息发送 {prefix}扔漂流瓶\n每个瓶子最多 {max_images} 张图片，单个文件最大 {max_file_size} MB\n内容末尾加上 -p，捡到的人会被戳一戳（仅 QQ）\n内容末尾加上 -t 3天，瓶子 3 天后才能被捡到，也可以写 -t 12小时 或 -t {date}\n{limits}\n{sea}"
   }
 }

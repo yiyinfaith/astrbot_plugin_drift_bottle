@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import mimetypes
+import os
 import re
 import shutil
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -22,6 +25,8 @@ from astrbot.api import logger
 from .store import Attachment
 
 MB = 1024 * 1024
+FACE = "[表情]"
+ABANDONED_SECONDS = 86400
 KINDS: tuple[tuple[type, str], ...] = (
     (Comp.Image, "image"),
     (Comp.Video, "video"),
@@ -29,6 +34,14 @@ KINDS: tuple[tuple[type, str], ...] = (
     (Comp.File, "file"),
 )
 DEFAULT_NAMES = {"image": "图片", "video": "视频.mp4", "record": "语音.amr", "file": "文件"}
+# 系统自带的类型表各不相同，少了的在这里补上
+TYPES = mimetypes.MimeTypes()
+for _suffix, _type in {
+    ".webp": "image/webp", ".avif": "image/avif", ".heic": "image/heic",
+    ".mkv": "video/x-matroska", ".flv": "video/x-flv", ".m4v": "video/mp4",
+    ".flac": "audio/flac", ".ogg": "audio/ogg", ".m4a": "audio/mp4", ".aac": "audio/aac", ".amr": "audio/amr",
+}.items():  # fmt: skip
+    TYPES.add_type(_type, _suffix)
 DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=900, sock_connect=20, sock_read=60)
 
 
@@ -40,24 +53,35 @@ def kind_of(component: Any) -> str | None:
     return next((kind for cls, kind in KINDS if isinstance(component, cls)), None)
 
 
+def words(component: Any) -> str:
+    """文字和表情在瓶子里的写法；QQ 自带的表情只有编号，没法原样带过去。"""
+    if isinstance(component, Comp.Face):
+        return FACE
+    return component.text or "" if isinstance(component, Comp.Plain) else ""
+
+
 def plain_text(components: list[Any]) -> str:
-    return "".join(c.text for c in components if isinstance(c, Comp.Plain) and c.text).strip()
+    return "".join(map(words, components)).strip()
 
 
 # ---------- 收集 ----------
 
 
-async def collect(event: Any) -> tuple[list[Any], str]:
-    """返回 (随消息发送和被引用的媒体, 被引用的文字)。"""
+async def collect(event: Any, *, transcribed: bool = False) -> tuple[list[Any], str]:
+    """返回 (随消息发送和被引用的媒体, 被引用的文字)。transcribed 表示 AstrBot 会把语音换成转写的文字。"""
     messages = event.get_messages()
     found = [c for c in messages if kind_of(c)]
     reply = next((c for c in messages if isinstance(c, Comp.Reply)), None)
     if reply is None:
         return found, ""
     chain = list(reply.chain or [])
-    if not any(kind_of(c) or isinstance(c, Comp.Plain) for c in chain) and event.get_platform_name() == "aiocqhttp":
-        # 适配器取不到文件链接时会丢掉文件段，这里直接问协议端
-        chain = await _quoted_from_onebot(event, reply.id)
+    if event.get_platform_name() == "aiocqhttp" and not any(map(kind_of, chain)):
+        if not any(map(words, chain)):  # 适配器取不到文件链接时会丢掉文件段，这里直接问协议端
+            chain = await _quoted_from_onebot(event, reply.id)
+        elif transcribed:
+            with contextlib.suppress(MediaError):  # 读不到就用现有的文字
+                original = await _quoted_from_onebot(event, reply.id)
+                chain = original if any(map(kind_of, original)) else chain
     return found + [c for c in chain if kind_of(c)], plain_text(chain)
 
 
@@ -81,6 +105,8 @@ async def _quoted_from_onebot(event: Any, message_id: Any) -> list[Any]:
         match segment.get("type"):
             case "text":
                 components.append(Comp.Plain(str(data.get("text") or "")))
+            case "face":
+                components.append(Comp.Face(id=int(data.get("id") or 0)))
             case "image":
                 components.append(Comp.Image(file=str(data.get("file") or ""), url=url))
             case "video":
@@ -109,12 +135,18 @@ async def _quoted_from_onebot(event: Any, message_id: Any) -> list[Any]:
 # ---------- 保存 ----------
 
 
+def drop(part: Path) -> None:
+    """删掉临时文件；被取消时线程可能还开着它，Windows 上删不掉，留到下次启动再清理，不能盖掉取消。"""
+    with contextlib.suppress(OSError):
+        part.unlink(missing_ok=True)
+
+
 class MediaFolder:
     def __init__(self, root: Path) -> None:
         self.root = root
         root.mkdir(parents=True, exist_ok=True)
         for leftover in root.glob("*.part"):  # 上次下载到一半就退出留下的
-            leftover.unlink(missing_ok=True)
+            drop(leftover)
 
     def path(self, attachment: Attachment) -> Path:
         return self.root / attachment.path
@@ -126,6 +158,15 @@ class MediaFolder:
             except OSError as exc:
                 logger.warning(f"[漂流瓶] 删除附件 {name} 失败：{exc}")
 
+    def abandoned(self) -> list[str]:
+        """放了一天以上的附件文件名，数据库里没有记录的就是以前没删掉的。"""
+        before = time.time() - ABANDONED_SECONDS
+        return [
+            path.name
+            for path in self.root.iterdir()
+            if re.fullmatch(r"[0-9a-f]{32}(\.(?!part$)[a-z0-9]+)?", path.name) and path.stat().st_mtime < before
+        ]
+
     async def save(self, event: Any, component: Any, limit: int) -> Attachment:
         """把一个媒体组件保存成本地文件，超过 limit 字节时拒绝。"""
         kind = kind_of(component) or "file"
@@ -134,7 +175,7 @@ class MediaFolder:
             await _fetch(event, component, kind, part, limit)
             return self.commit(await _describe(part, kind, _display_name(component, kind)))
         except BaseException:
-            part.unlink(missing_ok=True)
+            drop(part)
             raise
 
     async def stage(self, upload: Any, limit: int) -> Attachment:
@@ -149,7 +190,7 @@ class MediaFolder:
                         raise _too_large(limit)
                     await asyncio.to_thread(output.write, chunk)
             name = _clean_name(upload.filename or "") or DEFAULT_NAMES["file"]
-            kind = (mimetypes.guess_type(name)[0] or "").partition("/")[0]
+            kind = (TYPES.guess_type(name)[0] or "").partition("/")[0]
             if kind == "image":
                 try:
                     return await _describe(part, "image", name)
@@ -157,11 +198,13 @@ class MediaFolder:
                     kind = "file"
             return await _describe(part, "video" if kind == "video" else "file", name)
         except BaseException:
-            part.unlink(missing_ok=True)
+            drop(part)
             raise
 
     def commit(self, staged: Attachment) -> Attachment:
-        (self.root / staged.path).with_suffix(".part").rename(self.root / staged.path)
+        path = self.root / staged.path
+        path.with_suffix(".part").rename(path)
+        os.utime(path)  # 可能暂存了很久，别被当成没人要的文件
         return staged
 
     def discard(self, staged: Attachment) -> None:
@@ -178,7 +221,7 @@ async def _describe(part: Path, kind: str, name: str) -> Attachment:
     else:
         suffix = Path(name).suffix.lower()
         suffix = suffix if re.fullmatch(r"\.(?!part$)[a-z0-9]{1,10}", suffix) else ""
-    mime = mimetypes.guess_type(f"x{suffix}")[0] or "application/octet-stream"
+    mime = TYPES.guess_type(f"x{suffix}")[0] or "application/octet-stream"
     return Attachment(kind, name, part.with_suffix(suffix).name, mime, size)
 
 
@@ -225,8 +268,18 @@ def _local(source: str) -> Path | None:
 
 async def _fetch(event: Any, component: Any, kind: str, dest: Path, limit: int) -> None:
     file_field = component.file_ if kind == "file" else component.file
+    # QQ 视频和语音的 file 字段是发送者起的文件名，写成服务器上的路径时不能照着去读
+    if kind in ("video", "record") and event.get_platform_name() == "aiocqhttp":
+        embedded = str(file_field or "").startswith(("http://", "https://", "base64://", "data:"))
+        file_field = file_field if embedded else None
     sources = [str(s) for s in (component.url, file_field, getattr(component, "path", None)) if s]
-    for source in sources:
+    if not sources:
+        raise MediaError("拿不到文件，请重新发送后再试")
+    if path := _local(str(getattr(component, "path", None) or "")):  # AstrBot 或协议端已经准备好的文件
+        await _copy(path, dest, limit)
+        return
+    url = next((s for s in sources if s.startswith(("http://", "https://"))), None)
+    for source in [] if url else sources:
         if source.startswith(("base64://", "data:")):
             encoded = source.removeprefix("base64://") if source.startswith("base64://") else source.partition(",")[2]
             if len(encoded) * 3 // 4 > limit + 2:
@@ -236,25 +289,28 @@ async def _fetch(event: Any, component: Any, kind: str, dest: Path, limit: int) 
         if path := _local(source):
             await _copy(path, dest, limit)
             return
-    if url := next((s for s in sources if s.startswith(("http://", "https://"))), None):
-        try:
-            await _download(url, dest, limit)
-            return
-        except aiohttp.ClientSSLError as exc:
-            logger.debug(f"[漂流瓶] 证书校验没通过，改用 AstrBot 自带的下载：{exc}")
-        except (TimeoutError, aiohttp.ClientError) as exc:
-            logger.warning(f"[漂流瓶] 下载失败：{type(exc).__name__}")
-            raise MediaError("下载失败，请稍后再试") from exc
+    if not url:
+        raise MediaError("下载失败，请重新发送后再试")
     try:
-        fetched = await (component.get_file() if kind == "file" else component.convert_to_file_path())
+        await _download(url, dest, limit, _slack_token(event, url))
+        return
+    except aiohttp.ClientSSLError as exc:
+        logger.debug(f"[漂流瓶] 证书校验没通过，改用 AstrBot 自带的下载：{exc}")
+    except (TimeoutError, aiohttp.ClientError) as exc:
+        logger.warning(f"[漂流瓶] 下载失败：{type(exc).__name__}")
+        raise MediaError("下载失败，请稍后再试") from exc
+    try:
+        if kind == "file":
+            fetched = await Comp.File(name="", url=url).get_file()
+        else:
+            fetched = await type(component)(file=url, url=url).convert_to_file_path()
     except Exception as exc:
         logger.warning(f"[漂流瓶] 获取{DEFAULT_NAMES[kind]}失败：{type(exc).__name__}")
         raise MediaError("下载失败，请重新发送后再试") from exc
     path = Path(fetched) if fetched else None
     if path is None or not path.is_file():
         raise MediaError("下载失败，请重新发送后再试")
-    if url:
-        event.track_temporary_local_file(str(path))  # AstrBot 下载的临时文件，用完由它清理
+    event.track_temporary_local_file(str(path))  # AstrBot 下载的临时文件，用完由它清理
     await _copy(path, dest, limit)
 
 
@@ -264,14 +320,24 @@ async def _copy(source: Path, dest: Path, limit: int) -> None:
     await asyncio.to_thread(shutil.copyfile, source, dest)
 
 
-async def _download(url: str, dest: Path, limit: int) -> None:
+def _slack_token(event: Any, url: str) -> str:
+    """Slack 的文件要带令牌才能下载，适配器没有处理；令牌只发给 Slack 自己的域名"""
+    if event.get_platform_name() != "slack" or not (urlparse(url).hostname or "").endswith(".slack.com"):
+        return ""
+    return str(getattr(getattr(event, "web_client", None), "token", None) or "")
+
+
+async def _download(url: str, dest: Path, limit: int, token: str = "") -> None:
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     async with (
         aiohttp.ClientSession(timeout=DOWNLOAD_TIMEOUT, trust_env=True) as session,
-        session.get(url) as response,
+        session.get(url, headers=headers) as response,
     ):
         if response.status != 200:
             logger.warning(f"[漂流瓶] 下载失败：HTTP {response.status}")
             raise MediaError("下载失败，文件可能已过期，请重新发送后再试")
+        if token and response.history and response.content_type == "text/html":
+            raise MediaError("Slack 不让下载这个文件，请管理员给应用加上 files:read 权限")
         if (response.content_length or 0) > limit:
             raise _too_large(limit)
         size = 0
