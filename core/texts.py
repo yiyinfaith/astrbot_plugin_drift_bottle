@@ -33,6 +33,12 @@ def size(count: int) -> str:
     return f"{value:.2f} GB"
 
 
+def contents(attachments: list[Attachment]) -> str:
+    counts = {kind: sum(a.kind == kind for a in attachments) for kind in LABELS}
+    units = {"image": "张", "video": "个", "record": "条", "file": "个"}
+    return "、".join(f"{count} {units[kind]}{LABELS[kind]}" for kind, count in counts.items() if count)
+
+
 def preview(bottle: Bottle, limit: int = 20) -> str:
     text = re.sub(r"\s+", " ", bottle.content).strip()
     text = f"{text[:limit]}…" if len(text) > limit else text

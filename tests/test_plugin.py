@@ -85,7 +85,8 @@ async def test_mention_in_content_hides_number(plugin):
 async def test_throw_with_image_and_quoted_image(plugin, picture):
     image = Comp.Image.fromFileSystem(str(picture))
     quoted = Comp.Reply(id=1, chain=[Comp.Image.fromBase64(base64.b64encode(PNG).decode())])
-    await run(plugin.throw_bottle, Event(chain=[quoted, Comp.Plain("/扔漂流瓶 看图"), image]))
+    reply = await run(plugin.throw_bottle, Event(chain=[quoted, Comp.Plain("/扔漂流瓶 看图"), image]))
+    assert "编号是 1，里面装了 2 张图片。" in reply
     bottle = plugin.store.get(1)
     assert bottle.content == "看图"
     assert [a.kind for a in bottle.attachments] == ["image", "image"]

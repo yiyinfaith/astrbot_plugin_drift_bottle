@@ -181,7 +181,8 @@ class DriftBottlePlugin(Star):
                 raise
             logger.exception("[漂流瓶] 扔漂流瓶出错")
             return "漂流瓶没扔出去，请稍后再试。"
-        return f"🌊 漂流瓶已经扔进大海，编号是 {bottle_id}。"
+        packed = f"，里面装了 {inside}" if (inside := texts.contents(attachments)) else ""
+        return f"🌊 漂流瓶已经扔进大海，编号是 {bottle_id}{packed}。"
 
     def _throw_names(self) -> list[str]:
         """「扔漂流瓶」现在的指令名，跟随面板里的改名；被停用时为空。"""
