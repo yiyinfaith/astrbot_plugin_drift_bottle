@@ -4,7 +4,7 @@ import importlib
 import sys
 import types
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -37,7 +37,7 @@ class Event:
         self.user, self.name, self.group, self.platform = user, name, group, platform
         group_info = types.SimpleNamespace(group_name=f"群{group}") if group else None
         self.message_obj = types.SimpleNamespace(group=group_info)
-        self.unified_msg_origin = f"{platform}:GroupMessage:{group}"
+        self.unified_msg_origin = f"{platform}:GroupMessage:{group}" if group else f"{platform}:FriendMessage:{user}"
         self.is_at_or_wake_command = True
         self.bot = bot
         self.sent = []
@@ -96,6 +96,24 @@ class Bot:
         return answer
 
 
+class Config(dict):
+    saved = 0
+
+    def save_config(self):
+        self.saved += 1
+
+
+def notices(plugin):
+    """插件主动发出去的消息：[(会话, @ 了谁, 文字)]"""
+    result = []
+    for call in plugin.context.send_message.await_args_list:
+        origin, chain = call.args
+        text = "".join(c.text for c in chain.chain if isinstance(c, Comp.Plain)).strip()
+        assert_no_full_stop(text)
+        result.append((origin, next((str(c.qq) for c in chain.chain if isinstance(c, Comp.At)), None), text))
+    return result
+
+
 def assert_no_full_stop(text):
     """所有文字提示的末尾都不加句号"""
     assert not any(line.endswith(("。", ".")) for line in text.splitlines()), text
@@ -116,7 +134,9 @@ def make(tmp_path, monkeypatch):
     def build(**config):
         context = MagicMock()
         context.get_config.return_value = {"wake_prefix": ["/"], "timezone": "Asia/Shanghai"}
-        plugin = main.DriftBottlePlugin(context, config)
+        context.send_message = AsyncMock(return_value=True)
+        unlimited = {"daily_throws": 0, "daily_picks": 0, "cooldown_seconds": 0}
+        plugin = main.DriftBottlePlugin(context, Config({**unlimited, **config}))
         made.append(plugin)
         return plugin
 

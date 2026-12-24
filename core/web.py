@@ -10,8 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .courier import Courier, CourierError
 from .media import MB, MediaError, MediaFolder
-from .store import EVERYWHERE, SORTS, Attachment, Bottle, BottleStore, Place, User
+from .store import EVERYWHERE, PANEL, SORTS, Attachment, Bottle, BottleStore, Note, Place, User
+from .timer import LONGEST
 
 PAGE_SIZE = 20
 PREVIEW_LIMIT = 20 * MB
@@ -38,7 +40,10 @@ class Limits:
 
 
 class WebApi:
-    def __init__(self, store: BottleStore, folder: MediaFolder, limits: Limits, *, isolated: bool) -> None:
+    def __init__(
+        self, store: BottleStore, folder: MediaFolder, limits: Limits, courier: Courier, *, isolated: bool
+    ) -> None:
+        self._courier = courier
         self._limits = limits
         self._staged: dict[str, tuple[Attachment, float]] = {}
         self._store = store
@@ -79,7 +84,16 @@ class WebApi:
             "content": bottle.content,
             "poke": bottle.poke,
             "attachments": [self._file(a) for a in bottle.attachments],
+            "replies": [_note(note) for note in bottle.replies],
+            "reports": [_note(note) for note in bottle.reports],
+            "banned": {
+                "thrown": await asyncio.to_thread(self._store.banned, bottle.sender),
+                "picked": bottle.picker is not None and await asyncio.to_thread(self._store.banned, bottle.picker),
+            },
         }
+
+    async def bans(self, query: Mapping[str, Any]) -> dict[str, Any]:
+        return {"items": [{**_person(user), "at": at} for user, at in await asyncio.to_thread(self._store.bans)]}
 
     async def preview(self, query: Mapping[str, Any]) -> dict[str, Any]:
         item, path = await self.file(query)
@@ -108,6 +122,32 @@ class WebApi:
         if not count:
             raise WebError("没有可以放回的漂流瓶，它们都还在海里")
         return {"count": count}
+
+    async def dismiss(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """忽略举报。"""
+        await asyncio.to_thread(self._store.dismiss, _int(body.get("id")))
+        return {}
+
+    async def ban(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """加入或移出黑名单。"""
+        user = User(str(body.get("platform") or ""), str(body.get("user_id") or ""), str(body.get("name") or "")[:100])
+        if not user.platform or not user.id or user.platform == PANEL:
+            raise WebError("这个用户不能加入黑名单")
+        await asyncio.to_thread(self._store.ban if body.get("banned") is True else self._store.unban, user)
+        return {}
+
+    async def reply(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """以扔瓶子的人的身份回应，只能用在从管理页面扔的瓶子上。"""
+        bottle = await asyncio.to_thread(self._store.get, _int(body.get("id")))
+        if bottle is None:
+            raise WebError("这个漂流瓶已经不在了", 404)
+        if bottle.sender.platform != PANEL:
+            raise WebError("只能回应从管理页面扔的漂流瓶")
+        try:
+            sent = await self._courier.reply(bottle, bottle.sender, str(body.get("content") or "").strip())
+        except CourierError as exc:
+            raise WebError(str(exc)) from exc
+        return {"sent": sent}
 
     async def upload(self, upload: Any) -> dict[str, Any]:
         """暂存一个附件，保存漂流瓶时用返回的 token 引用。"""
@@ -158,7 +198,7 @@ class WebApi:
         if any(token not in self._staged for token in tokens):
             raise WebError("上传的附件已经失效，请重新上传")
         added = [self._staged[token][0] for token in tokens]
-        if not content and not kept and not added:
+        if not content and not kept and not added and not (old and old.cleaned):
             raise WebError("漂流瓶不能是空的，请写点内容或添加附件")
         # 上限调小以后，旧瓶子没动过的部分照样能保存
         if len(content) > self._limits.text and not (old and content == old.content):
@@ -166,14 +206,21 @@ class WebApi:
         images = sum(a.kind == "image" for a in [*kept, *added])
         if images > self._limits.images and any(a.kind == "image" for a in added):
             raise WebError(f"图片太多了，每个瓶子最多 {self._limits.images} 张，现在有 {images} 张")
+        open_at = _int(body.get("open_at"))
+        if old and (old.picked_at or open_at == old.open_at):
+            open_at = old.open_at
+        elif open_at:
+            now = time.time()
+            if not now < open_at <= now + LONGEST:
+                raise WebError("定时要选一个以后的时间，最多 10 年")
         place = Place("", "") if old else await self._target(str(body.get("scope") or EVERYWHERE))
 
         try:
             for token in tokens:
                 self._folder.commit(self._staged.pop(token)[0])
             if old is None:
-                user = User("webui", username, name)
-                bottle_id = await asyncio.to_thread(self._store.add, user, place, content, poke, added)
+                user = User(PANEL, username, name)
+                bottle_id = await asyncio.to_thread(self._store.add, user, place, content, poke, added, open_at=open_at)
                 return {"id": bottle_id}
             dropped = await asyncio.to_thread(
                 self._store.update,
@@ -183,6 +230,7 @@ class WebApi:
                 poke=poke,
                 keep=[a.id for a in kept],
                 added=added,
+                open_at=open_at,
             )
             if dropped is None:
                 raise WebError("这个漂流瓶已经不在了", 404)
@@ -213,6 +261,12 @@ class WebApi:
             "id": bottle.id,
             "preview": bottle.content[:200],
             "kinds": kinds,
+            "open_at": bottle.open_at,
+            "sealed": bottle.sealed,
+            "sea_at": bottle.sea_at,
+            "cleaned": bottle.cleaned,
+            "reply_count": len(bottle.replies),
+            "report_count": len(bottle.reports),
             "thrown": {**_person(bottle.sender), "place": bottle.place.name, "at": bottle.thrown_at},
             "picked": picked,
         }
@@ -235,6 +289,10 @@ def _previewable(item: Attachment) -> bool:
 
 def _person(user: Any) -> dict[str, str]:
     return {"name": user.name, "user_id": user.id, "platform": user.platform}
+
+
+def _note(note: Note) -> dict[str, Any]:
+    return {**_person(note.author), "content": note.content, "at": note.at}
 
 
 def _list(value: Any) -> list[Any]:

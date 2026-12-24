@@ -16,7 +16,9 @@ from .media import MediaFolder
 from .store import Attachment, Bottle
 
 
-async def deliver(event: Any, bottle: Bottle, title: str, tz: tzinfo | None, folder: MediaFolder, limit: int) -> None:
+async def deliver(
+    event: Any, bottle: Bottle, title: str, tz: tzinfo | None, folder: MediaFolder, limit: int, hint: str = ""
+) -> None:
     """文字和图片一起发，其他文件逐个发；群里文字超过 limit 字时用合并转发。
 
     文字都发不出去时抛出异常；只是附件没发出去时提示群友可以重新取。
@@ -27,7 +29,7 @@ async def deliver(event: Any, bottle: Bottle, title: str, tz: tzinfo | None, fol
         (present if folder.path(item).is_file() else missing).append(item)
     platform = event.get_platform_name()
     # Discord 会截断超过 2000 字的消息，先把前面的部分发出去
-    *opening, last = split(texts.card(bottle, title, tz, missing), 1900 if platform == "discord" else sys.maxsize)
+    *opening, last = split(texts.card(bottle, title, tz, missing, hint), 1900 if platform == "discord" else sys.maxsize)
     head: list[Any] = [Comp.Plain(last)]
     images = [Comp.Image.fromFileSystem(str(folder.path(a))) for a in present if a.kind == "image"]
     # QQ 官方接口一条消息只能带一张图

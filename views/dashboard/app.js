@@ -11,6 +11,7 @@ const TITLES = {
   "": ["全部漂流瓶", "每个瓶子的内容、去向和漂了多久"],
   floating: ["还在漂的漂流瓶", "还没有被人捡走的瓶子"],
   picked: ["已捡走的漂流瓶", "被谁捡走、漂了多久"],
+  reported: ["被举报的漂流瓶", "处理后删除瓶子，或忽略举报"],
 };
 
 const state = { status: "", q: "", scope: "", sort: "newest", page: 1, selected: null, listRun: 0, detailRun: 0 };
@@ -56,8 +57,9 @@ function time(timestamp, seconds = false) {
   return seconds ? `${text}:${two(d.getSeconds())}` : text;
 }
 
-const drifted = (bottle) => duration((bottle.picked?.at ?? Date.now() / 1000) - bottle.thrown.at);
-const badge = (bottle) => el("span", { class: `badge ${bottle.picked ? "ok" : "drift"}` }, bottle.picked ? "已捡走" : "还在漂");
+const drifted = (bottle) => duration((bottle.picked?.at ?? Date.now() / 1000) - bottle.sea_at);
+const badge = (bottle) => el("span", { class: `badge ${bottle.picked ? "ok" : bottle.sealed ? "" : "drift"}` }, bottle.picked ? "已捡走" : bottle.sealed ? "定时" : "还在漂");
+const opening = (bottle) => `${time(bottle.open_at)} 以后才能被捡到`;
 
 let snackbarTimer;
 function notify(message, kind = "") {
@@ -91,6 +93,7 @@ async function load() {
 function renderSummary({ summary, isolated }) {
   for (const node of document.querySelectorAll("[data-count]")) node.textContent = summary[node.dataset.count];
   $("metric-floating").textContent = summary.floating;
+  $("metric-sealed").textContent = summary.sealed ? `其中 ${summary.sealed} 个还没到时间` : "等着被捡走";
   $("metric-picked").textContent = summary.picked;
   $("metric-rate").textContent = summary.total ? `占全部的 ${Math.round((summary.picked / summary.total) * 100)}%` : "还没有漂流瓶";
   $("metric-average").textContent = summary.average_seconds === null ? "—" : duration(summary.average_seconds);
@@ -115,7 +118,7 @@ function renderList({ items, total, page, pages }) {
   $("list-count").textContent = `${filtered ? "找到" : "共"} ${total} 个`;
   $("list").replaceChildren(...items.map(row));
   if (!items.length) {
-    const text = filtered ? "没有符合条件的漂流瓶" : state.status === "picked" ? "还没有漂流瓶被捡走" : "海面上空空的，在群里发送「扔漂流瓶」，或者点右上角新建一个";
+    const text = filtered ? "没有符合条件的漂流瓶" : state.status === "picked" ? "还没有漂流瓶被捡走" : state.status === "reported" ? "没有被举报的漂流瓶" : "海面上空空的，在群里发送「扔漂流瓶」，或者点右上角新建一个";
     $("list").append(el("p", { class: "empty-list" }, text));
   }
   $("pager").classList.toggle("hidden", pages <= 1);
@@ -127,9 +130,11 @@ function renderList({ items, total, page, pages }) {
 function row(bottle) {
   const files = Object.entries(bottle.kinds).map(([kind, count]) =>
     el("span", { class: "file-tag" }, count > 1 ? `${KINDS[kind]} ×${count}` : KINDS[kind]));
+  if (bottle.reply_count) files.push(el("span", { class: "file-tag" }, `回应 ×${bottle.reply_count}`));
+  if (bottle.report_count) files.push(el("span", { class: "file-tag alert" }, `举报 ×${bottle.report_count}`));
   const fate = bottle.picked
     ? el("span", { class: "row-fate" }, "漂了 ", el("b", {}, drifted(bottle)), "，被 ", el("b", {}, bottle.picked.name), " 捡走")
-    : el("span", { class: "row-fate" }, "已经漂了 ", el("b", {}, drifted(bottle)));
+    : bottle.sealed ? el("span", { class: "row-fate" }, opening(bottle)) : el("span", { class: "row-fate" }, "已经漂了 ", el("b", {}, drifted(bottle)));
   const active = batching ? checked.has(bottle.id) : bottle.id === state.selected;
   return el("button", {
     type: "button", class: `bottle-item${active ? " active" : ""}`, "data-id": bottle.id, "aria-pressed": batching ? String(active) : undefined,
@@ -170,8 +175,51 @@ async function open(id) {
   }
 }
 
-function person({ name, user_id, platform }) {
-  return el("span", {}, el("strong", {}, name), el("span", { class: "muted-inline" }, ` ${PLATFORMS[platform] || platform} ${user_id}`));
+/** 一个人；传了 banned 时后面带黑名单按钮。 */
+function person(user, banned) {
+  const { name, user_id, platform } = user;
+  const toggle = banned === undefined || platform === "webui" ? null : el("button", {
+    type: "button", class: `link-action${banned ? "" : " danger"}`, onclick: () => (banned ? setBan(user, false) : askBan(user)),
+  }, banned ? "移出黑名单" : "加入黑名单");
+  return el("span", {}, el("strong", {}, name), el("span", { class: "muted-inline" }, ` ${PLATFORMS[platform] || platform} ${user_id} `), toggle);
+}
+
+function reportBox(bottle) {
+  return el("div", { class: "report-box" },
+    ...bottle.reports.map((note) => el("p", {}, person(note), el("span", {}, `举报于 ${time(note.at)}`), el("br"), note.content || "没有写原因")),
+    el("button", { type: "button", class: "row-action", onclick: () => dismiss(bottle.id) }, "忽略举报"));
+}
+
+/** 双方的回应；从管理页面扔的瓶子可以在这里接着回。 */
+function thread(bottle) {
+  const own = bottle.thrown.platform === "webui";
+  if (!bottle.replies.length && !own) return [];
+  const nodes = [el("h4", {}, bottle.replies.length ? `回应（${bottle.replies.length} 条）` : "回应")];
+  for (const note of bottle.replies) {
+    const bySender = note.platform === bottle.thrown.platform && note.user_id === bottle.thrown.user_id;
+    nodes.push(el("div", { class: `reply${bySender ? " by-sender" : ""}` },
+      el("small", {}, `${note.name} · ${bySender ? "扔瓶子的人" : "捡到的人"} · ${time(note.at)}`), el("p", {}, note.content)));
+  }
+  if (own) {
+    const input = el("textarea", { rows: 2, maxlength: 500, placeholder: "写一条回应，送给捡到瓶子的人", "aria-label": "回应内容" });
+    const send = el("button", { type: "submit", class: "btn primary" }, "发送回应");
+    nodes.push(el("form", {
+      class: "field reply-form",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        send.disabled = true;
+        try {
+          const { sent } = await bridge.apiPost("reply", { id: bottle.id, content: input.value });
+          notify(sent ? "回应已经送到" : "回应已经保存，但没能马上送到，对方查看这个瓶子时能看到", sent ? "success" : "");
+          await reload();
+        } catch (error) {
+          notify(error.message || "发送失败", "error"); // 留着写好的内容
+        }
+        send.disabled = false;
+      },
+    }, input, send));
+  }
+  return nodes;
 }
 
 function facts(...pairs) {
@@ -188,19 +236,23 @@ function renderDetail(bottle, run) {
       action("编辑", () => openEditor(bottle)),
       bottle.picked ? action("放回海里", () => askRelease([bottle.id])) : null,
       action("删除", () => askDelete([bottle.id]), "danger-action")),
+    bottle.reports.length ? reportBox(bottle) : null,
     bottle.content ? el("div", { class: "detail-content" }, bottle.content) : null,
+    bottle.cleaned ? el("p", { class: "muted" }, `有 ${bottle.cleaned} 个附件保存到期，已经自动清理`) : null,
   ];
   if (bottle.attachments.length) {
     nodes.push(el("div", { class: "attachments" }, ...bottle.attachments.map((item) => attachment(item, run))));
   }
   nodes.push(el("h4", {}, "扔出"), facts(
-    ["谁扔的", person(bottle.thrown)], ["在哪里", bottle.thrown.place], ["时间", time(bottle.thrown.at, true)],
+    ["谁扔的", person(bottle.thrown, bottle.banned.thrown)], ["在哪里", bottle.thrown.place], ["时间", time(bottle.thrown.at, true)],
+    ...(bottle.open_at ? [["定时开放", time(bottle.open_at)]] : []),
     ...(bottle.poke ? [["附加", "捡到时戳一戳"]] : []),
   ));
   nodes.push(el("h4", {}, "捡走"));
   nodes.push(bottle.picked
-    ? facts(["谁捡的", person(bottle.picked)], ["在哪里", bottle.picked.place], ["时间", time(bottle.picked.at, true)], ["漂了多久", drifted(bottle)])
-    : el("p", { class: "muted" }, `还没有人捡到，已经漂了 ${drifted(bottle)}`));
+    ? facts(["谁捡的", person(bottle.picked, bottle.banned.picked)], ["在哪里", bottle.picked.place], ["时间", time(bottle.picked.at, true)], ["漂了多久", drifted(bottle)])
+    : el("p", { class: "muted" }, bottle.sealed ? `还没到时间，${opening(bottle)}` : `还没有人捡到，已经漂了 ${drifted(bottle)}`));
+  if (bottle.picked) nodes.push(...thread(bottle));
   $("detail").className = "panel detail-panel";
   $("detail").replaceChildren(...nodes.filter(Boolean));
 }
@@ -306,13 +358,73 @@ function askDelete(ids) {
 function askRelease(ids) {
   ask({
     title: `把${ids.length === 1 ? " " : ""}${label(ids)}放回海里？`, ok: "放回海里",
-    text: "被谁捡走的记录会清除，之后可以再次被捡到。还在漂的瓶子不受影响",
+    text: "被谁捡走、双方的回应和举报都会清除，之后可以再次被捡到。还在漂的瓶子不受影响",
     run: async () => {
       const { count } = await bridge.apiPost("release", { ids });
       checked.clear();
       return ids.length === 1 ? `${ids[0]} 号漂流瓶已放回海里` : `已把 ${count} 个漂流瓶放回海里`;
     },
   });
+}
+
+async function dismiss(id) {
+  try {
+    await bridge.apiPost("dismiss", { id });
+    notify("已忽略举报", "success");
+  } catch (error) {
+    notify(error.message || "操作失败", "error");
+  }
+  await reload();
+}
+
+// ---------- 黑名单 ----------
+
+function askBan(user) {
+  ask({
+    title: `把 ${user.name} 加入黑名单？`, ok: "加入黑名单", danger: true,
+    text: "加入后不能再扔漂流瓶，也不能回应。已经扔出的瓶子不受影响",
+    run: async () => {
+      await bridge.apiPost("ban", { ...user, banned: true });
+      return `${user.name} 已加入黑名单`;
+    },
+  });
+}
+
+async function setBan(user, banned) {
+  try {
+    await bridge.apiPost("ban", { ...user, banned });
+    notify(`${user.name} 已移出黑名单`, "success");
+  } catch (error) {
+    notify(error.message || "操作失败", "error");
+  }
+  await reload();
+}
+
+async function openBans() {
+  try {
+    const { items } = await bridge.apiGet("bans", {});
+    $("bans-list").replaceChildren(...items.map((user) => el("div", { class: "attachment" }, el("div", { class: "attachment-row" },
+      el("div", { class: "attachment-info" }, el("strong", {}, user.name), el("small", {}, `${PLATFORMS[user.platform] || user.platform} ${user.user_id} · ${time(user.at)} 加入`)),
+      el("button", {
+        type: "button", class: "row-action",
+        onclick: async () => {
+          await setBan(user, false);
+          await openBans();
+        },
+      }, "移出")))));
+    if (!items.length) $("bans-list").append(el("p", { class: "empty-list" }, "黑名单是空的"));
+    if ($("bans").classList.contains("hidden")) {
+      $("bans").classList.remove("hidden");
+      $("bans-close").focus();
+    }
+  } catch (error) {
+    notify(error.message || "读取失败", "error");
+  }
+}
+
+function closeBans() {
+  $("bans").classList.add("hidden");
+  $("bans-open").focus();
 }
 
 // ---------- 批量管理 ----------
@@ -352,18 +464,23 @@ function togglePage() {
 
 // ---------- 新建和编辑 ----------
 
+/** 时间戳和 datetime-local 输入框的值互转，都按浏览器所在时区。 */
+const toLocal = (timestamp) => (timestamp ? time(timestamp).replace(" ", "T") : "");
+
 let editing = null; // { id, files: [{ id 或 token, name, kind, size }], uploading }
 
 function openEditor(bottle = null) {
   const limits = latest?.limits;
   if (!limits) return notify("还没有读取完，请稍后再试", "error");
-  editing = { id: bottle?.id ?? null, files: (bottle?.attachments ?? []).map((item) => ({ ...item })), uploading: 0 };
+  editing = { id: bottle?.id ?? null, files: (bottle?.attachments ?? []).map((item) => ({ ...item })), uploading: 0, openAt: bottle?.open_at ?? 0 };
   returnFocus = document.activeElement;
   $("editor-title").textContent = bottle ? `编辑 ${bottle.id} 号漂流瓶` : "新建漂流瓶";
   $("editor-save").textContent = bottle ? "保存" : "扔进海里";
   $("editor-content").value = bottle?.content ?? "";
   $("editor-name").value = bottle?.thrown.name ?? "";
   $("editor-poke").checked = Boolean(bottle?.poke);
+  $("editor-open").value = toLocal(editing.openAt);
+  $("editor-open-field").classList.toggle("hidden", Boolean(bottle?.picked)); // 捡走以后定时没有意义了
   $("editor-limits").textContent = `最多 ${limits.images} 张图片，单个文件最大 ${limits.file_mb} MB`;
   // 没开群隔离时所有群都能捡到，不用选
   $("editor-scope-field").classList.toggle("hidden", Boolean(bottle) || !latest.isolated);
@@ -436,7 +553,8 @@ function closeEditor(saved = false) {
 async function saveEditor(event) {
   event.preventDefault();
   if (!editing || editing.uploading) return;
-  const { id, files } = editing;
+  const { id, files, openAt } = editing;
+  const chosen = $("editor-open").value;
   $("editor-form").inert = true; // 保存期间不能取消或再加附件
   try {
     const result = await bridge.apiPost("save", {
@@ -444,6 +562,8 @@ async function saveEditor(event) {
       content: $("editor-content").value,
       sender_name: $("editor-name").value,
       poke: $("editor-poke").checked,
+      // 没改过就传回原来的时间，输入框只精确到分钟
+      open_at: chosen === toLocal(openAt) ? openAt : chosen ? Math.floor(new Date(chosen).getTime() / 1000) : 0,
       keep: files.filter((item) => !item.token).map((item) => item.id),
       uploads: files.filter((item) => item.token).map((item) => item.token),
     });
@@ -482,6 +602,7 @@ function bind() {
   $("nav").addEventListener("click", (event) => {
     const button = event.target.closest("button");
     if (!button) return;
+    if (button.id === "bans-open") return openBans();
     for (const node of $("nav").children) {
       node.classList.toggle("active", node === button);
       if (node === button) node.setAttribute("aria-current", "page");
@@ -508,7 +629,13 @@ function bind() {
   $("confirm-cancel").addEventListener("click", closeConfirm);
   $("confirm-ok").addEventListener("click", runConfirm);
   $("confirm").addEventListener("click", (event) => event.target === $("confirm") && closeConfirm());
-  document.addEventListener("keydown", (event) => event.key === "Escape" && confirming && closeConfirm());
+  $("bans-close").addEventListener("click", closeBans);
+  $("bans").addEventListener("click", (event) => event.target === $("bans") && closeBans());
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (confirming) closeConfirm();
+    else if (!$("bans").classList.contains("hidden")) closeBans();
+  });
 
   $("batch").addEventListener("click", () => setBatch(!batching));
   $("batch-all").addEventListener("click", togglePage);

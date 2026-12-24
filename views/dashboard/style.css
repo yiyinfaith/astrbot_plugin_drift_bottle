@@ -933,7 +933,7 @@ h3 {
 }
 
 .field textarea,
-.field input[type="text"] {
+.field input:not([type="file"]) {
   width: 100%;
   padding: 8px 12px;
   border: 1px solid var(--border-strong);
@@ -947,7 +947,7 @@ h3 {
 }
 
 .field textarea:focus,
-.field input[type="text"]:focus {
+.field input:not([type="file"]):focus {
   outline: none;
   border-color: var(--primary);
   box-shadow: var(--focus);
@@ -971,6 +971,70 @@ h3 {
   height: 16px;
   margin: 0;
   accent-color: var(--primary);
+}
+
+/* ---------- 回应、举报和黑名单 ---------- */
+
+.link-action {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--primary);
+  font-size: 12px;
+}
+
+.link-action.danger {
+  color: var(--error);
+}
+
+.link-action:hover {
+  text-decoration: underline;
+}
+
+.file-tag.alert {
+  border-color: var(--error);
+  color: var(--error);
+}
+
+.report-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--error-tonal);
+  font-size: 13px;
+}
+
+.report-box p {
+  margin: 0 0 10px;
+  overflow-wrap: anywhere;
+}
+
+.reply {
+  width: fit-content;
+  max-width: 90%;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  background: var(--surface-muted);
+}
+
+.reply.by-sender {
+  margin-left: auto;
+  background: var(--primary-tonal);
+}
+
+.reply small {
+  color: var(--muted);
+}
+
+.reply p {
+  margin: 2px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.reply-form {
+  align-items: flex-end;
 }
 
 /* ---------- 弹窗和提示 ---------- */

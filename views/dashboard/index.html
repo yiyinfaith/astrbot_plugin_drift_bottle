@@ -50,6 +50,16 @@
             <span class="nav-label">已捡走</span>
             <span class="nav-count" data-count="picked"></span>
           </button>
+          <button type="button" data-status="reported">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 22V4M4 4h13l-2.5 4.5L17 13H4" /></svg>
+            <span class="nav-label">被举报</span>
+            <span class="nav-count" data-count="reported"></span>
+          </button>
+          <button id="bans-open" type="button" aria-haspopup="dialog">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="m5.7 5.7 12.6 12.6" /></svg>
+            <span class="nav-label">黑名单</span>
+            <span class="nav-count" data-count="banned"></span>
+          </button>
         </nav>
         <p id="sea-mode" class="side-foot muted"></p>
       </aside>
@@ -67,7 +77,7 @@
         </header>
 
         <section class="metrics" aria-label="漂流瓶概况">
-          <div class="metric"><span>还在漂</span><strong id="metric-floating">—</strong><small>等着被捡走</small></div>
+          <div class="metric"><span>还在漂</span><strong id="metric-floating">—</strong><small id="metric-sealed">等着被捡走</small></div>
           <div class="metric"><span>已捡走</span><strong id="metric-picked">—</strong><small id="metric-rate">—</small></div>
           <div class="metric"><span>平均多久被捡走</span><strong id="metric-average">—</strong><small>从扔出到被捡走</small></div>
           <div class="metric"><span>附件占用</span><strong id="metric-size">—</strong><small id="metric-files">—</small></div>
@@ -144,6 +154,10 @@
           <span class="field-label">谁能捡到</span>
           <select id="editor-scope" aria-label="谁能捡到"></select>
         </div>
+        <label id="editor-open-field" class="field" for="editor-open">
+          <span class="field-label">定时开放 <small>到这个时间才能被捡到，留空马上就能捡</small></span>
+          <input id="editor-open" type="datetime-local" />
+        </label>
         <label class="check-field"><input id="editor-poke" type="checkbox" /> 捡到时戳一戳对方（仅 QQ）</label>
         <div class="modal-actions">
           <button id="editor-cancel" class="row-action" type="button">取消</button>
@@ -151,6 +165,16 @@
         </div>
       </form>
     </div>
+
+    <div id="bans" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="bans-title">
+      <div class="panel modal-panel editor-panel">
+        <h3 id="bans-title">黑名单</h3>
+        <p>名单里的人不能扔漂流瓶，也不能回应。在漂流瓶详情里可以把人加进来</p>
+        <div id="bans-list" class="attachments"></div>
+        <div class="modal-actions"><button id="bans-close" class="row-action" type="button">关闭</button></div>
+      </div>
+    </div>
+
     <div id="snackbar" class="snackbar hidden" role="status"></div>
     <script type="module" src="./app.js?v=1.0.0"></script>
   </body>

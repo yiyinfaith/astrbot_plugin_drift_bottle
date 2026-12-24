@@ -1,13 +1,16 @@
 import asyncio
 import base64
 import json
+import sqlite3
+import sys
+import time
 import zipfile
 from pathlib import Path
 
 import astrbot.api.message_components as Comp
 import pytest
 from aiohttp import web
-from conftest import PNG, ROOT, Bot, Event, assert_no_full_stop, main, run
+from conftest import PNG, ROOT, Bot, Config, Event, assert_no_full_stop, main, notices, run
 
 
 def files(plugin):
@@ -168,7 +171,7 @@ async def test_quote_with_auto_mention(plugin):
     async def listen(*chain, woken=False):
         event = Event(chain=list(chain))
         event.is_at_or_wake_command = woken
-        return await run(plugin.throw_with_auto_mention, event)
+        return await run(plugin.quote_with_auto_mention, event)
 
     assert "编号是 1" in await listen(reply, at, Comp.Plain("/扔漂流瓶"))
     assert plugin.store.get(1).content == "被引用的话"
@@ -255,7 +258,7 @@ async def test_concurrent_picks_never_share(plugin):
         await throw(plugin, str(i))
     results = await asyncio.gather(*(pick(plugin, user=str(100 + i)) for i in range(30)))
     assert sum(bool(event.sent) for event, _ in results) == 20
-    assert plugin.store.remaining(main.User("aiocqhttp", "1", ""), None) == (0, 0)
+    assert plugin.store.remaining(main.User("aiocqhttp", "1", ""), None) == (0, 0, 0)
 
 
 # ---------- 内容太长 ----------
@@ -373,7 +376,16 @@ async def test_help_matches_commands(plugin):
         for f in h.event_filters
         if isinstance(f, main.CommandFilter)
     }
-    assert names == {"漂流瓶帮助", "扔漂流瓶", "捡漂流瓶", "我的漂流瓶", "剩余漂流瓶"}
+    assert names == {
+        "漂流瓶帮助",
+        "扔漂流瓶",
+        "捡漂流瓶",
+        "我的漂流瓶",
+        "剩余漂流瓶",
+        "回漂流瓶",
+        "举报漂流瓶",
+        "漂流瓶排行",
+    }
     assert all(f"/{name}" in text for name in names - {"漂流瓶帮助"})
 
 
@@ -391,6 +403,297 @@ def test_config_hints_have_no_full_stop():
     for item in schema.values():
         assert_no_full_stop(item["description"])
         assert_no_full_stop(item["hint"])
+        assert_no_full_stop(str(item["default"]) if item["type"] != "list" else "\n".join(item["default"]))
+
+
+async def test_old_default_help_is_upgraded(make, monkeypatch):
+    old = "以前的默认内容"
+    monkeypatch.setattr(main, "OLD_HELP", {main.hashlib.sha256(old.encode()).hexdigest()})
+    config = Config(help_text=old)
+    assert "{prefix}回漂流瓶" in main._help_text(config) == config["help_text"] and config.saved == 1
+    config = Config(help_text="自己写的")
+    assert main._help_text(config) == "自己写的" and config.saved == 0
+
+
+# ---------- 次数和冷却 ----------
+
+
+async def test_daily_limits(make, monkeypatch):
+    plugin = make(daily_throws=2, daily_picks=1)
+    assert "不能是空的" in await throw(plugin, "")  # 没扔成不算次数
+    await throw(plugin, "a")
+    broken = Comp.Reply(id=1, chain=[Comp.File(name="a.zip", file="/没有这个文件")])
+    assert "没扔出去" in await run(plugin.throw_bottle, Event(chain=[broken, Comp.Plain("/扔漂流瓶 b")]))
+    await throw(plugin, "b")
+    assert "今天已经扔了 2 个" in await throw(plugin, "c")
+    assert "编号是" in await throw(plugin, "别人不受影响", user="9")
+    assert (await pick(plugin))[0].sent
+    assert "今天已经捡了 1 个" in (await pick(plugin))[1]
+    plugin.store._db.execute("UPDATE usage SET day = '2000-01-01'")
+    assert "编号是" in await throw(plugin, "第二天")
+    assert (await pick(plugin))[0].sent
+
+
+async def test_empty_sea_and_failure_do_not_count(make):
+    plugin = make(daily_picks=1, cooldown_seconds=60)
+    assert "没有别人的" in (await pick(plugin))[1]
+    await throw(plugin, "a")
+    event = Event(user="2")
+    event.fail = lambda chain: True
+    assert "放回海里" in await run(plugin.pick_bottle, event)
+    assert (await pick(plugin))[0].sent
+
+
+async def test_cooldown(make):
+    plugin = make(cooldown_seconds=60)
+    await throw(plugin, "a")
+    assert "秒再来吧" in await throw(plugin, "b")
+    assert (await pick(plugin, user="1", platform="telegram"))[0].sent
+    plugin.store._db.execute("UPDATE usage SET last_at = last_at - 61")
+    assert "编号是 2" in await throw(plugin, "b")
+
+
+async def test_junk(make):
+    plugin = make(junk_chance=100, junk_texts=["一只靴子", " "], daily_picks=1)
+    await throw(plugin, "a")
+    assert (await pick(plugin))[1] == "一只靴子"
+    assert "今天已经捡了 1 个" in (await pick(plugin))[1]
+    assert plugin.store.summary()["floating"] == 1
+
+
+# ---------- 定时 ----------
+
+
+async def test_timed_bottle(plugin):
+    assert "以后才能被捡到" in await throw(plugin, "新年快乐 -t 3天 -p")
+    bottle = plugin.store.get(1)
+    assert (bottle.content, bottle.poke, bottle.sealed) == ("新年快乐", True, True)
+    assert abs(bottle.open_at - time.time() - 3 * 86400) < 5
+    assert "没有别人的" in (await pick(plugin))[1]
+    remaining = await run(plugin.remaining_bottles, Event(user="2"))
+    assert "漂着 0 个" in remaining and "1 个定时漂流瓶还没到时间" in remaining
+    assert "以后才能被捡到" in await run(plugin.my_bottles, Event(), "")
+    event = Event()
+    await run(plugin.my_bottles, event, "1")
+    assert "以后才能被捡到" in event.sent[0][0].text
+    now = int(time.time())
+    plugin.store._db.execute("UPDATE bottles SET thrown_at = ?, open_at = ?", (now - 9 * 86400, now - 86400))
+    event, _ = await pick(plugin)
+    assert "（漂了 1 天）" in event.sent[0][0].text  # 从开放时开始算
+
+
+@pytest.mark.parametrize(
+    ("text", "content", "seconds"),
+    [("a -t 90分钟", "a", 5400), ("a -t2小时 b", "a b", 7200), ("-t 1 周", "", 604800), ("a -t 1h", "a", 3600)],
+)
+def test_timer_units(text, content, seconds):
+    rest, open_at = main.take(text, None)
+    assert " ".join(rest.split()) == content and abs(open_at - time.time() - seconds) < 5
+
+
+async def test_timer_dates_and_mistakes(plugin):
+    content, open_at = main.take("a -t 2033-01-02 08:30", main.ZoneInfo("Asia/Shanghai"))
+    assert (content, open_at) == ("a", 1988238600)
+    assert main.take("x-t 3天 ls -t foo bar", None) == ("x-t 3天 ls -t foo bar", 0)
+    for text, reason in (
+        ("a -t 明天", "没看懂"),
+        ("a -t", "没看懂"),
+        ("a -t 2030-02-31", "没有 2030-02-31"),
+        ("a -t 2001-01-01", "已经过了"),
+        ("a -t 99年", "最多 10 年"),
+    ):
+        assert reason in await throw(plugin, text)
+    assert plugin.store.summary()["total"] == 0
+
+
+# ---------- 通知和回应 ----------
+
+
+async def test_pick_notice(make):
+    plugin = make()
+    await throw(plugin, "群里", group="100")
+    await pick(plugin, group="200")
+    [(origin, mentioned, text)] = notices(plugin)
+    assert (origin, mentioned) == ("aiocqhttp:GroupMessage:100", "1")
+    assert text.startswith("🍾 你的 1 号漂流瓶漂了") and "小红" not in text
+    await throw(plugin, "私聊", group="")
+    await pick(plugin)
+    assert len(notices(plugin)) == 1
+
+    everywhere = make(pick_notice="群里和私聊")
+    await throw(everywhere, "私聊", group="")
+    await pick(everywhere)
+    assert notices(everywhere)[0][:2] == ("aiocqhttp:FriendMessage:1", None)
+    silent = make(pick_notice="关闭")
+    await throw(silent, "群里")
+    await pick(silent)
+    assert notices(silent) == []
+
+
+async def test_reply_back_and_forth(make):
+    plugin = make(pick_notice="关闭")
+    await throw(plugin, "一号", group="100")
+    first, _ = await pick(plugin, group="200")
+    await throw(plugin, "二号", group="100")
+    await pick(plugin, group="200")
+    card = first.sent[0][0].text
+    assert "/回漂流瓶 内容" in card
+
+    async def reply(text, quote=None, **kwargs):
+        chain = [Comp.Reply(id=1, chain=[Comp.Plain(quote)])] if quote else []
+        event = Event(chain=[*chain, Comp.Plain(f"/回漂流瓶 {text}")], **kwargs)
+        return await run(plugin.reply_bottle, event)
+
+    red = {"user": "2", "name": "小红", "group": "200"}
+    # 引用优先，引用时开头的数字是内容
+    assert "送给扔 1 号" in await reply("3 个愿望", card, **red)
+    origin, mentioned, text = notices(plugin)[-1]
+    assert (origin, mentioned) == ("aiocqhttp:GroupMessage:100", "1")
+    assert "1 号漂流瓶有新的回应\n来自：小红\n内容：3 个愿望" in text
+    # 扔的人引用通知接着回，送到捡瓶子的群
+    assert "送给捡到 1 号" in await reply("祝你实现", text)
+    assert notices(plugin)[-1][:2] == ("aiocqhttp:GroupMessage:200", "2")
+    # 不引用：写编号，或默认最近的一个
+    assert "2 号" in await reply("#2 你好", **red)
+    assert "2 号" in await reply("谢谢")
+    assert [note.content for note in plugin.store.get(1).replies] == ["3 个愿望", "祝你实现"]
+    # 不相干的人、没捡到的、空的、太长的
+    assert "没有扔过或捡到过 1 号" in await reply("1 你好", user="7")
+    assert "还没有捡到过" in await reply("你好", user="7")
+    assert "不能是空的" in await reply("1", **red)
+    assert "最多 500 字" in await reply("1 " + "长" * 501, **red)
+    await throw(plugin, "三号")
+    assert "还没有人捡到" in await reply("3 在吗")
+    listing = await run(plugin.my_bottles, Event(), "")
+    assert "2 条回应" in listing
+    event = Event(user="2")
+    await run(plugin.my_bottles, event, "1")
+    assert "💌 回应（2 条）" in event.sent[0][0].text and "祝你实现" in event.sent[0][0].text
+
+
+async def test_reply_limits_and_failures(plugin):
+    await throw(plugin, "你好")
+    await pick(plugin)
+    plugin.context.send_message.side_effect = RuntimeError("平台不支持")
+
+    async def reply(**kwargs):
+        return await run(plugin.reply_bottle, Event("/回漂流瓶 在吗", **kwargs))
+
+    assert "没能马上送到" in await reply(user="2")
+    plugin.context.send_message.side_effect = None
+    plugin.context.send_message.return_value = False
+    assert "没能马上送到" in await reply(user="2")
+    for _ in range(3):
+        await reply(user="2")
+    assert "已经连续回应 5 条" in await reply(user="2")
+    await reply(user="1")
+    assert "装进 1 号" in await reply(user="2")
+    # 放回海里后，下一个人看不到以前的回应
+    await plugin.web.release({"ids": [1]})
+    event, _ = await pick(plugin, user="3")
+    assert "回应（" not in event.sent[0][0].text and plugin.store.get(1).replies == []
+
+
+async def test_reply_with_auto_mention(plugin):
+    await throw(plugin, "你好")
+    await pick(plugin)
+    quote = Comp.Reply(id=1, chain=[Comp.Plain("编号：1")])
+    event = Event(chain=[quote, Comp.At(qq="555", name="张三"), Comp.Plain("/回漂流瓶 收到")], user="2")
+    event.is_at_or_wake_command = False
+    assert "送给扔 1 号" in await run(plugin.quote_with_auto_mention, event)
+    assert plugin.store.get(1).replies[0].content == "收到"
+
+
+# ---------- 举报、黑名单和清理 ----------
+
+
+async def test_report_and_ban(plugin):
+    await throw(plugin, "广告")
+    await throw(plugin, "正常", user="5")
+    while plugin.store.get(1).picker is None:
+        await pick(plugin)
+    assert "已经举报 1 号" in await run(plugin.report_bottle, Event("/举报漂流瓶 1 是广告", user="2"))
+    await run(plugin.report_bottle, Event("/举报漂流瓶 1 还是广告", user="2"))  # 同一个人只算一次
+    assert "没有扔过或捡到过" in await run(plugin.report_bottle, Event("/举报漂流瓶 1", user="7"))
+    data = await plugin.web.bottles({"status": "reported"})
+    assert [item["id"] for item in data["items"]] == [1] and data["summary"]["reported"] == 1
+    detail = await plugin.web.bottle({"id": 1})
+    assert [note["content"] for note in detail["reports"]] == ["还是广告"]
+
+    person = {key: detail["thrown"][key] for key in ("platform", "user_id", "name")}
+    await plugin.web.ban({**person, "banned": True})
+    assert "已经禁止你扔" in await throw(plugin, "再来")
+    assert "已经禁止你回应" in await run(plugin.reply_bottle, Event("/回漂流瓶 1 哼"))
+    assert (await plugin.web.bottle({"id": 1}))["banned"] == {"thrown": True, "picked": False}
+    assert [x["user_id"] for x in (await plugin.web.bans({}))["items"]] == ["1"]
+    await plugin.web.ban({**person, "banned": False})
+    assert "编号是" in await throw(plugin, "再来")
+    await plugin.web.dismiss({"id": 1})
+    assert (await plugin.web.bottles({}))["summary"]["reported"] == 0
+    with pytest.raises(main.WebError):
+        await plugin.web.ban({"platform": "webui", "user_id": "root", "banned": True})
+
+
+async def test_expired_attachments(plugin, picture):
+    chain = [Comp.Plain("/扔漂流瓶"), Comp.Image.fromFileSystem(str(picture))]
+    for _ in range(4):
+        await run(plugin.throw_bottle, Event(chain=chain))
+    for _ in range(3):
+        await pick(plugin)
+    picked = [i for i in range(1, 5) if plugin.store.get(i).picker]
+    old, reported, recent = picked
+    plugin.store._db.execute(f"UPDATE bottles SET picked_at = picked_at - 31 * 86400 WHERE id IN ({old}, {reported})")
+    await run(plugin.report_bottle, Event(f"/举报漂流瓶 {reported}", user="2"))
+    await plugin.clean()
+    assert [len(plugin.store.get(i).attachments) for i in (old, reported, recent)] == [0, 1, 1]
+    assert len(files(plugin)) == 3 and plugin.store.get(old).cleaned == 1
+    event = Event(user="2")
+    await run(plugin.my_bottles, event, str(old))
+    assert "1 个附件保存到期" in event.sent[0][0].text
+    await plugin.web.save({"id": old, "content": "", "sender_name": "改名"}, "root")
+
+
+async def test_background_cleaning_stops(make):
+    plugin = make()
+    await plugin.initialize()
+    await asyncio.sleep(0.05)
+    assert not plugin._cleaner.done()
+    await plugin.terminate()
+    assert plugin._cleaner.cancelled()
+    off = make(attachment_keep_days=0)
+    await off.initialize()
+    assert off._cleaner is None
+
+
+# ---------- 排行 ----------
+
+
+async def test_ranking(make):
+    plugin = make()
+    assert "还没有人扔过" in await run(plugin.bottle_ranking, Event())
+    for i in range(3):
+        await throw(plugin, "秘密", name=f"旧名{i}")
+    await throw(plugin, "秘密", user="5", name="小刚")
+    await throw(plugin, "秘密 -t 3天", user="6", name="定时")
+    await plugin.web.save({"content": "页面", "sender_name": "管理"}, "root")
+    plugin.store._db.execute("UPDATE bottles SET thrown_at = thrown_at - 86400 WHERE id = 4")
+    await pick(plugin, group="200")
+    text = await run(plugin.bottle_ranking, Event())
+    assert "1. 旧名2：3 个" in text and "2. 小刚：1 个" in text and "管理：" not in text
+    assert (
+        "1. 小红：1 个" in text
+        and "1. 4 号，小刚 扔的，漂了 1 天" in text
+        and "秘密" not in text
+        and "5 号" not in text
+    )
+
+
+async def test_ranking_with_isolation(make):
+    plugin = make(group_isolation=True)
+    await throw(plugin, "a", group="100")
+    text = await run(plugin.bottle_ranking, Event(group="100"))
+    assert "本群" in text and "小明：1 个" in text
+    assert "还没有人扔过" in await run(plugin.bottle_ranking, Event(group="200"))
 
 
 # ---------- 管理页面接口 ----------
@@ -535,6 +838,45 @@ async def test_web_bottle_with_isolation(make):
     assert "都能捡" in event.sent[0][0].text
     assert "没有扔过或捡到过" in await run(plugin.my_bottles, Event(user="2", group="100"), "2")
     assert "只给一群" in (await pick(plugin, group="100"))[0].sent[0][0].text
+
+
+async def test_web_reply_and_timer(plugin):
+    web = plugin.web
+    now = int(time.time())
+    await refused(web.save({"content": "x", "open_at": now - 60}, "root"), "以后的时间")
+    await web.save({"content": "页面", "sender_name": "船长", "open_at": now + 3600}, "root")
+    row = (await web.bottles({}))["items"][0]
+    assert row["sealed"] and (await web.bottles({}))["summary"]["sealed"] == 1
+    await refused(web.reply({"id": 1, "content": "在吗"}), "还没有人捡到")
+    await web.save({"id": 1, "content": "页面", "sender_name": "船长", "open_at": 0}, "root")
+    await pick(plugin, group="200")
+    assert notices(plugin) == []
+    assert "送给扔 1 号" in await run(plugin.reply_bottle, Event("/回漂流瓶 你好", user="2", name="小红"))
+    assert notices(plugin) == []
+    assert await web.reply({"id": 1, "content": " 欢迎 "}) == {"sent": True}
+    assert notices(plugin)[0][:2] == ("aiocqhttp:GroupMessage:200", "2") and "来自：船长" in notices(plugin)[0][2]
+    assert [note["content"] for note in (await web.bottle({"id": 1}))["replies"]] == ["你好", "欢迎"]
+    await refused(web.reply({"id": 1, "content": ""}), "不能是空的")
+    await throw(plugin, "群友的")
+    await refused(web.reply({"id": 2, "content": "x"}), "只能回应从管理页面扔的")
+
+
+async def test_upgrade_from_first_version(make, tmp_path):
+    """1.0.0 最初的数据库能直接升级，瓶子还在。"""
+    migrations = sys.modules[main.BottleStore.__module__].MIGRATIONS
+    db = sqlite3.connect(tmp_path / "bottles.db")
+    db.executescript(f"{migrations[0]}PRAGMA user_version = 1;")
+    db.execute(
+        "INSERT INTO bottles (content, sender_platform, sender_id, sender_name, scope, scope_name, thrown_at)"
+        " VALUES ('旧瓶子', 'aiocqhttp', '1', '小明', 'aiocqhttp:100', '群', 1)"
+    )
+    db.commit()
+    db.close()
+    plugin = make()
+    event, _ = await pick(plugin)
+    assert "旧瓶子" in event.sent[0][0].text
+    assert notices(plugin) == []  # 旧瓶子没有记录会话，通知不了
+    assert "没能马上送到" in await run(plugin.reply_bottle, Event("/回漂流瓶 你好", user="2"))
 
 
 async def test_data_survives_reload(make):
