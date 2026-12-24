@@ -2,31 +2,37 @@
   "group_isolation": {
     "type": "bool",
     "description": "群隔离",
-    "hint": "关闭时所有群共享漂流瓶。打开后只能捡到本群扔的漂流瓶，所有私聊算作同一片海。随时可以切换，已有的漂流瓶不受影响。",
+    "hint": "关闭时所有群共享漂流瓶。打开后只能捡到本群扔的漂流瓶，所有私聊算作同一片海。随时可以切换，已有的漂流瓶不受影响",
     "default": false
   },
   "max_text_length": {
     "type": "int",
     "description": "文字长度上限",
-    "hint": "每个漂流瓶最多多少字。",
+    "hint": "每个漂流瓶最多多少字",
     "default": 500
   },
   "max_images": {
     "type": "int",
     "description": "图片数量上限",
-    "hint": "每个漂流瓶最多多少张图片，填 0 不允许装图片。",
+    "hint": "每个漂流瓶最多多少张图片，填 0 不允许装图片",
     "default": 9
   },
   "max_file_size_mb": {
     "type": "int",
     "description": "单个文件大小上限（MB）",
-    "hint": "图片、视频、语音和其他文件都按这个上限。",
+    "hint": "图片、视频、语音和其他文件都按这个上限",
     "default": 100
   },
   "max_storage_mb": {
     "type": "int",
     "description": "附件总空间上限（MB）",
-    "hint": "所有漂流瓶的附件加起来最多占用多少空间，满了以后只能扔文字。填 0 不限制。",
+    "hint": "所有漂流瓶的附件加起来最多占用多少空间，满了以后只能扔文字。填 0 不限制",
     "default": 2048
+  },
+  "help_text": {
+    "type": "text",
+    "description": "帮助内容",
+    "hint": "发送「漂流瓶帮助」时显示的内容，清空后恢复默认。可用的占位符：{prefix} 指令前缀，{max_images} 图片数量上限，{max_file_size} 单个文件大小上限，{sea} 说明漂流瓶是所有群共享还是只在本群",
+    "default": "🍾 漂流瓶帮助菜单\n{prefix}扔漂流瓶 内容：扔出一个漂流瓶，可以和图片一起发\n{prefix}捡漂流瓶：随机捡一个别人扔的漂流瓶\n{prefix}我的漂流瓶：查看自己扔出和捡到的漂流瓶\n{prefix}我的漂流瓶 编号：查看其中一个的完整内容\n{prefix}剩余漂流瓶：查看还有多少漂流瓶没被捡走\n\n想装图片、视频、压缩包等文件，先把它发出来，再引用那条消息发送 {prefix}扔漂流瓶\n每个瓶子最多 {max_images} 张图片，单个文件最大 {max_file_size} MB\n内容末尾加上 -p，捡到的人会被戳一戳（仅 QQ）\n{sea}"
   }
 }

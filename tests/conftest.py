@@ -74,6 +74,9 @@ class Event:
     async def send(self, chain):
         if self.fail(chain.chain):
             raise RuntimeError("发送失败")
+        for component in chain.chain:
+            if isinstance(component, Comp.Plain):
+                assert_no_full_stop(component.text)
         self.sent.append(chain.chain)
 
 
@@ -90,9 +93,16 @@ class Bot:
         return answer
 
 
+def assert_no_full_stop(text):
+    """所有文字提示的末尾都不加句号"""
+    assert not any(line.endswith(("。", ".")) for line in text.splitlines()), text
+
+
 async def run(handler, *args):
     """执行一条指令，返回它回复的文字。"""
-    return "\n".join([result.get_plain_text() async for result in handler(*args)])
+    text = "\n".join([result.get_plain_text() async for result in handler(*args)])
+    assert_no_full_stop(text)
+    return text
 
 
 @pytest.fixture

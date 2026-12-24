@@ -1,12 +1,13 @@
 import asyncio
 import base64
+import json
 import zipfile
 from pathlib import Path
 
 import astrbot.api.message_components as Comp
 import pytest
 from aiohttp import web
-from conftest import PNG, Bot, Event, main, run
+from conftest import PNG, ROOT, Bot, Event, assert_no_full_stop, main, run
 
 
 def files(plugin):
@@ -86,7 +87,7 @@ async def test_throw_with_image_and_quoted_image(plugin, picture):
     image = Comp.Image.fromFileSystem(str(picture))
     quoted = Comp.Reply(id=1, chain=[Comp.Image.fromBase64(base64.b64encode(PNG).decode())])
     reply = await run(plugin.throw_bottle, Event(chain=[quoted, Comp.Plain("/扔漂流瓶 看图"), image]))
-    assert "编号是 1，里面装了 2 张图片。" in reply
+    assert "编号是 1，里面装了 2 张图片" in reply
     bottle = plugin.store.get(1)
     assert bottle.content == "看图"
     assert [a.kind for a in bottle.attachments] == ["image", "image"]
@@ -320,6 +321,22 @@ async def test_help_matches_commands(plugin):
     }
     assert names == {"漂流瓶帮助", "扔漂流瓶", "捡漂流瓶", "我的漂流瓶", "剩余漂流瓶"}
     assert all(f"/{name}" in text for name in names - {"漂流瓶帮助"})
+
+
+async def test_help_is_editable(make):
+    text = await run(make().bottle_help, Event())
+    assert text.startswith("🍾 漂流瓶帮助菜单\n/扔漂流瓶") and "最多 9 张" in text and "最大 100 MB" in text
+    assert text.endswith("漂流瓶在所有群之间漂，捡到的可能来自别的群") and "{" not in text
+    custom = make(help_text="{prefix}捡漂流瓶 {未知} {0} {sea}", group_isolation=True)
+    assert await run(custom.bottle_help, Event()) == "/捡漂流瓶 {未知} {0} 漂流瓶只在本群里漂"
+    assert await run(make(help_text=" \n").bottle_help, Event()) == text
+
+
+def test_config_hints_have_no_full_stop():
+    schema = json.loads((ROOT / "_conf_schema.json").read_text(encoding="utf-8"))
+    for item in schema.values():
+        assert_no_full_stop(item["description"])
+        assert_no_full_stop(item["hint"])
 
 
 # ---------- 管理页面接口 ----------

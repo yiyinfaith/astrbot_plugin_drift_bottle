@@ -47,7 +47,7 @@ async def deliver(event: Any, bottle: Bottle, title: str, tz: tzinfo | None, fol
         await _poke(event)
     if failed:
         names = "、".join(dict.fromkeys(failed))
-        await event.send(_chain([Comp.Plain(f"{names} 没发出来，可以用「我的漂流瓶 {bottle.id}」再取一次。")]))
+        await event.send(_chain([Comp.Plain(f"{names} 没发出来，可以用「我的漂流瓶 {bottle.id}」再取一次")]))
 
 
 def _chain(components: list[Any]) -> MessageChain:

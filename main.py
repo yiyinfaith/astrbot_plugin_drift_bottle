@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,7 @@ class DriftBottlePlugin(Star):
         self.max_images = _number(config, "max_images", 9, 0)
         self.max_file_mb = _number(config, "max_file_size_mb", 100, 1)
         self.max_storage_mb = _number(config, "max_storage_mb", 2048, 0)
+        self.help_text = str(config.get("help_text") or "").strip() or _default_help()
         data_dir = Path(StarTools.get_data_dir(PLUGIN_NAME))
         self.folder = MediaFolder(data_dir / "files")
         self.store = BottleStore(data_dir / "bottles.db")
@@ -54,12 +56,16 @@ class DriftBottlePlugin(Star):
 
     # ---------- 指令 ----------
 
-    @filter.command("漂流瓶帮助")
+    @filter.command("漂流瓶帮助", alias={"漂流瓶菜单"})
     async def bottle_help(self, event: AstrMessageEvent):
         """查看漂流瓶的玩法和指令"""
         yield event.plain_result(
             texts.usage(
-                self._prefix(event), isolated=self.isolated, max_images=self.max_images, max_file_mb=self.max_file_mb
+                self.help_text,
+                prefix=self._prefix(event),
+                isolated=self.isolated,
+                max_images=self.max_images,
+                max_file_mb=self.max_file_mb,
             )
         )
 
@@ -74,14 +80,14 @@ class DriftBottlePlugin(Star):
         place = await self._place(event)
         bottle = await asyncio.to_thread(self.store.pick, _user(event), place, self._sea(place))
         if bottle is None:
-            yield event.plain_result("海面上没有别人的漂流瓶了，过一会儿再来看看吧。")
+            yield event.plain_result("海面上没有别人的漂流瓶了，过一会儿再来看看吧")
             return
         try:
             await deliver(event, bottle, "🍾 你捡到了一个漂流瓶！", self._timezone(), self.folder)
         except Exception as exc:
             await asyncio.to_thread(self.store.release, bottle.id)
             logger.error(f"[漂流瓶] {bottle.id} 号瓶子发送失败，已放回海里：{exc}")
-            yield event.plain_result("漂流瓶没能捞上来，已经放回海里了，请稍后再试。")
+            yield event.plain_result("漂流瓶没能捞上来，已经放回海里了，请稍后再试")
 
     @filter.command("我的漂流瓶")
     async def my_bottles(self, event: AstrMessageEvent, target: GreedyStr):
@@ -98,7 +104,7 @@ class DriftBottlePlugin(Star):
                 or not (picked_by_me or _same(bottle.sender, user))
                 or scope not in (None, bottle.place.scope)
             ):
-                yield event.plain_result(f"你没有扔过或捡到过 {number[1]} 号漂流瓶。")
+                yield event.plain_result(f"你没有扔过或捡到过 {number[1]} 号漂流瓶")
                 return
             title = "🍾 你捡到的漂流瓶" if picked_by_me else "📮 你扔出的漂流瓶"
             bottle.poke = False  # 只在捡到的那一刻戳
@@ -106,7 +112,7 @@ class DriftBottlePlugin(Star):
                 await deliver(event, bottle, title, self._timezone(), self.folder)
             except Exception as exc:
                 logger.error(f"[漂流瓶] {bottle.id} 号瓶子发送失败：{exc}")
-                yield event.plain_result("漂流瓶发送失败，请稍后再试。")
+                yield event.plain_result("漂流瓶发送失败，请稍后再试")
             return
         page_match = re.fullmatch(r"第?\s*(\d{1,6})\s*页", target)
         if target and not page_match:
@@ -116,11 +122,11 @@ class DriftBottlePlugin(Star):
         thrown, thrown_total = await asyncio.to_thread(self.store.owned, "sender", user, scope, page, MINE_PAGE_SIZE)
         picked, picked_total = await asyncio.to_thread(self.store.owned, "picker", user, scope, page, MINE_PAGE_SIZE)
         if not thrown_total and not picked_total:
-            yield event.plain_result(f"你还没有扔过或捡到过漂流瓶，发送 {self._prefix(event)}{THROW} 内容 试试吧。")
+            yield event.plain_result(f"你还没有扔过或捡到过漂流瓶，发送 {self._prefix(event)}{THROW} 内容 试试吧")
             return
         pages = -(-max(thrown_total, picked_total) // MINE_PAGE_SIZE)
         if page > pages:
-            yield event.plain_result(f"一共只有 {pages} 页。")
+            yield event.plain_result(f"一共只有 {pages} 页")
             return
         yield event.plain_result(
             texts.mine(thrown, thrown_total, picked, picked_total, page, pages, self._prefix(event))
@@ -130,14 +136,14 @@ class DriftBottlePlugin(Star):
     async def remaining_bottles(self, event: AstrMessageEvent):
         """查看还有多少漂流瓶没被捡走"""
         total, own = await asyncio.to_thread(self.store.remaining, _user(event), self._sea(await self._place(event)))
-        text = f"🌊 海面上还漂着 {total} 个漂流瓶。"
+        text = f"🌊 海面上还漂着 {total} 个漂流瓶"
         if own:
-            text += f"\n其中 {own} 个是你自己扔的，只能等别人来捡。"
+            text += f"\n其中 {own} 个是你自己扔的，只能等别人来捡"
         yield event.plain_result(text)
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     async def throw_with_auto_mention(self, event: AstrMessageEvent):
-        """引用消息时 QQ 会自动 @ 对方，AstrBot 因此认不出后面的「扔漂流瓶」，在这里补上。"""
+        """引用消息时 QQ 会自动 @ 对方，AstrBot 因此认不出后面的「扔漂流瓶」，在这里补上"""
         if event.is_at_or_wake_command or not any(isinstance(c, Comp.Reply) for c in event.get_messages()):
             return
         if self._typed_text(event, need_prefix=True) is not None:
@@ -157,13 +163,13 @@ class DriftBottlePlugin(Star):
             content = content or quoted
             if not content and not media:
                 return (
-                    "漂流瓶不能是空的，请写点内容或附上图片。\n"
+                    "漂流瓶不能是空的，请写点内容或附上图片\n"
                     f"想装视频或文件，先把它发出来，再引用那条消息发送 {self._prefix(event)}{THROW}"
                 )
             if len(content) > self.max_text:
-                return f"内容太长了，最多 {self.max_text} 字，现在有 {len(content)} 字。"
+                return f"内容太长了，最多 {self.max_text} 字，现在有 {len(content)} 字"
             if (images := sum(kind_of(c) == "image" for c in media)) > self.max_images:
-                return f"图片太多了，每个瓶子最多 {self.max_images} 张，现在有 {images} 张。"
+                return f"图片太多了，每个瓶子最多 {self.max_images} 张，现在有 {images} 张"
             stored = await asyncio.to_thread(self.store.stored_bytes) if media else 0
             for component in media:
                 item = await self.folder.save(event, component, self.max_file_mb * MB)
@@ -176,13 +182,13 @@ class DriftBottlePlugin(Star):
         except BaseException as exc:
             await asyncio.to_thread(self.folder.remove, [a.path for a in attachments])
             if isinstance(exc, MediaError):
-                return f"漂流瓶没扔出去：{exc}。"
+                return f"漂流瓶没扔出去：{exc}"
             if not isinstance(exc, Exception):
                 raise
             logger.exception("[漂流瓶] 扔漂流瓶出错")
-            return "漂流瓶没扔出去，请稍后再试。"
+            return "漂流瓶没扔出去，请稍后再试"
         packed = f"，里面装了 {inside}" if (inside := texts.contents(attachments)) else ""
-        return f"🌊 漂流瓶已经扔进大海，编号是 {bottle_id}{packed}。"
+        return f"🌊 漂流瓶已经扔进大海，编号是 {bottle_id}{packed}"
 
     def _throw_names(self) -> list[str]:
         """「扔漂流瓶」现在的指令名，跟随面板里的改名；被停用时为空。"""
@@ -281,6 +287,12 @@ def _user(event: AstrMessageEvent) -> User:
 
 def _same(one: User, other: User) -> bool:
     return (one.platform, one.id) == (other.platform, other.id)
+
+
+def _default_help() -> str:
+    """配置里清空帮助内容时，用配置文件里的默认内容"""
+    schema = json.loads(Path(__file__).with_name("_conf_schema.json").read_text(encoding="utf-8"))
+    return schema["help_text"]["default"]
 
 
 def _number(config: AstrBotConfig, key: str, default: int, minimum: int) -> int:

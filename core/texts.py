@@ -95,19 +95,12 @@ def mine(
     return "\n".join(lines)
 
 
-def usage(prefix: str, *, isolated: bool, max_images: int, max_file_mb: int) -> str:
-    return "\n".join(
-        [
-            "🍾 漂流瓶",
-            f"{prefix}扔漂流瓶 内容：扔出一个漂流瓶，可以和图片一起发",
-            f"{prefix}捡漂流瓶：随机捡一个别人扔的漂流瓶",
-            f"{prefix}我的漂流瓶：查看自己扔出和捡到的漂流瓶",
-            f"{prefix}我的漂流瓶 编号：查看其中一个的完整内容",
-            f"{prefix}剩余漂流瓶：查看还有多少漂流瓶没被捡走",
-            "",
-            f"想装图片、视频、压缩包等文件，先把它发出来，再引用那条消息发送 {prefix}扔漂流瓶。",
-            f"每个瓶子最多 {max_images} 张图片，单个文件最大 {max_file_mb} MB。",
-            "内容末尾加上 -p，捡到的人会被戳一戳（仅 QQ）。",
-            "漂流瓶只在本群里漂。" if isolated else "漂流瓶在所有群之间漂，捡到的可能来自别的群。",
-        ]
-    )
+def usage(template: str, *, prefix: str, isolated: bool, max_images: int, max_file_mb: int) -> str:
+    """把帮助内容里的占位符换成实际的值；其他花括号原样保留"""
+    values = {
+        "{prefix}": prefix,
+        "{max_images}": str(max_images),
+        "{max_file_size}": str(max_file_mb),
+        "{sea}": "漂流瓶只在本群里漂" if isolated else "漂流瓶在所有群之间漂，捡到的可能来自别的群",
+    }
+    return re.sub("|".join(map(re.escape, values)), lambda match: values[match[0]], template)
