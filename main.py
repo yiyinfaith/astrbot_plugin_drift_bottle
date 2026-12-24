@@ -11,17 +11,18 @@ from zoneinfo import ZoneInfo
 
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
-from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot.api.star import Context, Star, StarTools
-from astrbot.api.web import error_response, file_response, json_response, request
+from astrbot.api.web import PluginUploadFile, error_response, file_response, json_response, request
 from astrbot.core.star.filter.command import CommandFilter, GreedyStr
 from astrbot.core.star.star_handler import star_handlers_registry
 
 from .core import texts
 from .core.delivery import deliver
+from .core.longtext import fold
 from .core.media import MB, MediaError, MediaFolder, collect, kind_of
 from .core.store import Attachment, BottleStore, Place, User
-from .core.web import WebApi, WebError
+from .core.web import Limits, WebApi, WebError
 
 PLUGIN_NAME = "astrbot_plugin_drift_bottle"
 THROW = "扔漂流瓶"
@@ -33,23 +34,31 @@ class DriftBottlePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
         self.isolated = bool(config.get("group_isolation", False))
-        self.max_text = _number(config, "max_text_length", 500, 1)
+        self.max_text = _number(config, "max_text_length", 5000, 1)
         self.max_images = _number(config, "max_images", 9, 0)
         self.max_file_mb = _number(config, "max_file_size_mb", 100, 1)
         self.max_storage_mb = _number(config, "max_storage_mb", 2048, 0)
+        self.forward_length = _number(config, "forward_length", 500, 0)
         self.help_text = str(config.get("help_text") or "").strip() or _default_help()
         data_dir = Path(StarTools.get_data_dir(PLUGIN_NAME))
         self.folder = MediaFolder(data_dir / "files")
         self.store = BottleStore(data_dir / "bottles.db")
-        self.web = WebApi(self.store, self.folder, isolated=self.isolated)
+        limits = Limits(self.max_text, self.max_images, self.max_file_mb, self.max_storage_mb)
+        self.web = WebApi(self.store, self.folder, limits, isolated=self.isolated)
         for path, method in (
             ("bottles", "GET"),
             ("bottle", "GET"),
             ("preview", "GET"),
             ("file", "GET"),
+            ("upload", "POST"),
+            ("discard", "POST"),
+            ("save", "POST"),
+            ("release", "POST"),
             ("delete", "POST"),
         ):
-            context.register_web_api(f"/{PLUGIN_NAME}/{path}", self._web_handler(path), [method], f"漂流瓶 {path}")
+            context.register_web_api(
+                f"/{PLUGIN_NAME}/{path}", self._web_handler(path, method), [method], f"漂流瓶 {path}"
+            )
 
     async def terminate(self) -> None:
         await asyncio.to_thread(self.store.close)
@@ -59,15 +68,14 @@ class DriftBottlePlugin(Star):
     @filter.command("漂流瓶帮助", alias={"漂流瓶菜单"})
     async def bottle_help(self, event: AstrMessageEvent):
         """查看漂流瓶的玩法和指令"""
-        yield event.plain_result(
-            texts.usage(
-                self.help_text,
-                prefix=self._prefix(event),
-                isolated=self.isolated,
-                max_images=self.max_images,
-                max_file_mb=self.max_file_mb,
-            )
+        text = texts.usage(
+            self.help_text,
+            prefix=self._prefix(event),
+            isolated=self.isolated,
+            max_images=self.max_images,
+            max_file_mb=self.max_file_mb,
         )
+        yield self._result(event, text)
 
     @filter.command(THROW)
     async def throw_bottle(self, event: AstrMessageEvent):
@@ -83,7 +91,7 @@ class DriftBottlePlugin(Star):
             yield event.plain_result("海面上没有别人的漂流瓶了，过一会儿再来看看吧")
             return
         try:
-            await deliver(event, bottle, "🍾 你捡到了一个漂流瓶！", self._timezone(), self.folder)
+            await deliver(event, bottle, "🍾 你捡到了一个漂流瓶！", self._timezone(), self.folder, self.forward_length)
         except Exception as exc:
             await asyncio.to_thread(self.store.release, bottle.id)
             logger.error(f"[漂流瓶] {bottle.id} 号瓶子发送失败，已放回海里：{exc}")
@@ -99,17 +107,16 @@ class DriftBottlePlugin(Star):
         if number := re.fullmatch(r"#?(\d{1,18})", target):
             bottle = await asyncio.to_thread(self.store.get, int(number[1]))
             picked_by_me = bottle is not None and bottle.picker is not None and _same(bottle.picker, user)
-            if (
-                bottle is None
-                or not (picked_by_me or _same(bottle.sender, user))
-                or scope not in (None, bottle.place.scope)
-            ):
+            place = None
+            if bottle is not None and (picked_by_me or _same(bottle.sender, user)):
+                place = bottle.picked_place if picked_by_me else bottle.place
+            if bottle is None or place is None or scope not in (None, place.scope):
                 yield event.plain_result(f"你没有扔过或捡到过 {number[1]} 号漂流瓶")
                 return
             title = "🍾 你捡到的漂流瓶" if picked_by_me else "📮 你扔出的漂流瓶"
             bottle.poke = False  # 只在捡到的那一刻戳
             try:
-                await deliver(event, bottle, title, self._timezone(), self.folder)
+                await deliver(event, bottle, title, self._timezone(), self.folder, self.forward_length)
             except Exception as exc:
                 logger.error(f"[漂流瓶] {bottle.id} 号瓶子发送失败：{exc}")
                 yield event.plain_result("漂流瓶发送失败，请稍后再试")
@@ -128,9 +135,8 @@ class DriftBottlePlugin(Star):
         if page > pages:
             yield event.plain_result(f"一共只有 {pages} 页")
             return
-        yield event.plain_result(
-            texts.mine(thrown, thrown_total, picked, picked_total, page, pages, self._prefix(event))
-        ).use_markdown(False)
+        text = texts.mine(thrown, thrown_total, picked, picked_total, page, pages, self._prefix(event))
+        yield self._result(event, text).use_markdown(False)
 
     @filter.command("剩余漂流瓶")
     async def remaining_bottles(self, event: AstrMessageEvent):
@@ -220,6 +226,11 @@ class DriftBottlePlugin(Star):
 
     # ---------- 会话信息 ----------
 
+    def _result(self, event: AstrMessageEvent, text: str) -> MessageEventResult:
+        """可能很长的回复，在群里太长时用合并转发。"""
+        folded = fold(event, [Comp.Plain(text)], self.forward_length)
+        return event.chain_result(folded) if folded else event.plain_result(text)
+
     def _prefixes(self, event: AstrMessageEvent) -> list[str]:
         value = self.context.get_config(umo=event.unified_msg_origin).get("wake_prefix") or []
         return [value] if isinstance(value, str) else [str(x) for x in value]
@@ -252,15 +263,25 @@ class DriftBottlePlugin(Star):
 
     # ---------- 面板接口 ----------
 
-    def _web_handler(self, path: str):
+    def _web_handler(self, path: str, method: str):
         async def handle():
             try:
                 if path == "file":
                     item, location = await self.web.file(request.query)
                     # 一律按附件下载，避免浏览器直接打开群友上传的网页
                     return file_response(location, filename=item.name, content_type="application/octet-stream")
-                source = await request.json(default={}) if path == "delete" else request.query
-                return json_response(await getattr(self.web, path)(source))
+                if path == "upload":
+                    upload = (await request.files()).get("file")
+                    if not isinstance(upload, PluginUploadFile):
+                        raise WebError("没有收到文件")
+                    return json_response(await self.web.upload(upload))
+                if method == "GET":
+                    return json_response(await getattr(self.web, path)(request.query))
+                body = await request.json(default={})
+                body = body if isinstance(body, dict) else {}
+                if path == "save":
+                    return json_response(await self.web.save(body, request.username or "admin"))
+                return json_response(await getattr(self.web, path)(body))
             except WebError as exc:
                 return error_response(str(exc), status_code=exc.status)
             except Exception:

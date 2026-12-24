@@ -71,6 +71,9 @@ class Event:
     def plain_result(self, text):
         return MessageEventResult().message(text)
 
+    def chain_result(self, chain):
+        return MessageEventResult(chain=chain)
+
     async def send(self, chain):
         if self.fail(chain.chain):
             raise RuntimeError("发送失败")

@@ -46,6 +46,8 @@ CREATE TABLE attachments (
 CREATE INDEX idx_attachments_bottle ON attachments (bottle_id);
 """
 
+EVERYWHERE = "*"  # 管理页面扔的瓶子可以不限定群，开了群隔离也都能捡到
+
 SORTS = {
     "newest": "thrown_at DESC, id DESC",
     "oldest": "thrown_at, id",
@@ -131,7 +133,7 @@ class BottleStore:
     def _bottles(self, rows: Sequence[sqlite3.Row]) -> list[Bottle]:
         bottles = {row["id"]: _bottle(row) for row in rows}
         if bottles:
-            marks = ",".join("?" * len(bottles))
+            marks = _marks(list(bottles))
             for row in self._all(f"SELECT * FROM attachments WHERE bottle_id IN ({marks}) ORDER BY id", list(bottles)):
                 bottles[row["bottle_id"]].attachments.append(_attachment(row))
         return list(bottles.values())
@@ -154,10 +156,7 @@ class BottleStore:
                     int(time.time()),
                 ),
             ).lastrowid
-            db.executemany(
-                "INSERT INTO attachments (bottle_id, kind, name, path, mime, size) VALUES (?, ?, ?, ?, ?, ?)",
-                [(bottle_id, a.kind, a.name, a.path, a.mime, a.size) for a in attachments],
-            )
+            _attach(db, int(bottle_id or 0), attachments)
         return int(bottle_id or 0)
 
     def pick(self, picker: User, place: Place, scope: str | None) -> Bottle | None:
@@ -165,8 +164,8 @@ class BottleStore:
         with self._write() as db:
             row = db.execute(
                 "SELECT id FROM bottles WHERE picked_at IS NULL AND NOT (sender_platform = :platform AND sender_id = :id)"
-                " AND (:scope IS NULL OR scope = :scope) ORDER BY RANDOM() LIMIT 1",
-                {"platform": picker.platform, "id": picker.id, "scope": scope},
+                " AND (:scope IS NULL OR scope IN (:scope, :everywhere)) ORDER BY RANDOM() LIMIT 1",
+                {"platform": picker.platform, "id": picker.id, "scope": scope, "everywhere": EVERYWHERE},
             ).fetchone()
             if row is None:
                 return None
@@ -177,14 +176,50 @@ class BottleStore:
             )
         return self.get(row["id"])
 
-    def release(self, bottle_id: int) -> None:
-        """没能送到群友手里的瓶子放回海里。"""
+    def release(self, *bottle_ids: int) -> int:
+        """把捡走的瓶子放回海里，返回放回了几个。"""
         with self._write() as db:
-            db.execute(
+            return db.execute(
                 "UPDATE bottles SET picker_platform = NULL, picker_id = NULL, picker_name = NULL, picked_scope = NULL,"
-                " picked_scope_name = NULL, picked_at = NULL WHERE id = ?",
-                (bottle_id,),
-            )
+                " picked_scope_name = NULL, picked_at = NULL"
+                f" WHERE picked_at IS NOT NULL AND id IN ({_marks(bottle_ids)})",
+                bottle_ids,
+            ).rowcount
+
+    # ---------- 修改 ----------
+
+    def update(
+        self,
+        bottle_id: int,
+        *,
+        content: str,
+        sender_name: str,
+        poke: bool,
+        keep: Sequence[int],
+        added: Sequence[Attachment],
+    ) -> list[str] | None:
+        """修改瓶子，附件只保留 keep 里的并加上 added；返回要清理的附件路径，瓶子不存在时返回 None。"""
+        with self._write() as db:
+            if not db.execute(
+                "UPDATE bottles SET content = ?, sender_name = ?, poke = ? WHERE id = ?",
+                (content, sender_name, int(poke), bottle_id),
+            ).rowcount:
+                return None
+            dropped = db.execute(
+                f"SELECT id, path FROM attachments WHERE bottle_id = ? AND id NOT IN ({_marks(keep)})",
+                (bottle_id, *keep),
+            ).fetchall()
+            db.executemany("DELETE FROM attachments WHERE id = ?", [(row["id"],) for row in dropped])
+            _attach(db, bottle_id, added)
+        return [row["path"] for row in dropped]
+
+    def delete(self, *bottle_ids: int) -> tuple[int, list[str]]:
+        """删除瓶子，返回 (删了几个, 要清理的附件路径)。"""
+        marks = _marks(bottle_ids)
+        with self._write() as db:
+            rows = db.execute(f"SELECT path FROM attachments WHERE bottle_id IN ({marks})", bottle_ids).fetchall()
+            count = db.execute(f"DELETE FROM bottles WHERE id IN ({marks})", bottle_ids).rowcount
+        return count, [row["path"] for row in rows]
 
     # ---------- 查询 ----------
 
@@ -195,8 +230,8 @@ class BottleStore:
         """返回 (还没被捡走的数量, 其中自己扔的数量)。"""
         row = self._all(
             "SELECT COUNT(*) AS total, COALESCE(SUM(sender_platform = :platform AND sender_id = :id), 0) AS own"
-            " FROM bottles WHERE picked_at IS NULL AND (:scope IS NULL OR scope = :scope)",
-            {"platform": user.platform, "id": user.id, "scope": scope},
+            " FROM bottles WHERE picked_at IS NULL AND (:scope IS NULL OR scope IN (:scope, :everywhere))",
+            {"platform": user.platform, "id": user.id, "scope": scope, "everywhere": EVERYWHERE},
         )[0]
         return row["total"], row["own"]
 
@@ -204,7 +239,8 @@ class BottleStore:
         """某人扔出（role=sender）或捡到（role=picker）的瓶子，新的在前。"""
         if role not in ("sender", "picker"):
             raise ValueError(role)
-        where = f"{role}_platform = :platform AND {role}_id = :id AND (:scope IS NULL OR scope = :scope)"
+        column = "scope" if role == "sender" else "picked_scope"
+        where = f"{role}_platform = :platform AND {role}_id = :id AND (:scope IS NULL OR {column} = :scope)"
         params = {"platform": user.platform, "id": user.id, "scope": scope}
         total = self._all(f"SELECT COUNT(*) FROM bottles WHERE {where}", params)[0][0]
         order = "thrown_at" if role == "sender" else "picked_at"
@@ -271,13 +307,16 @@ class BottleStore:
         rows = self._all("SELECT * FROM attachments WHERE id = ?", (attachment_id,))
         return _attachment(rows[0]) if rows else None
 
-    def delete(self, bottle_id: int) -> list[str] | None:
-        """删除瓶子，返回要清理的附件路径；瓶子不存在时返回 None。"""
-        with self._write() as db:
-            paths = [r["path"] for r in db.execute("SELECT path FROM attachments WHERE bottle_id = ?", (bottle_id,))]
-            if not db.execute("DELETE FROM bottles WHERE id = ?", (bottle_id,)).rowcount:
-                return None
-        return paths
+
+def _marks(values: Sequence[int]) -> str:
+    return ",".join("?" * len(values))
+
+
+def _attach(db: sqlite3.Connection, bottle_id: int, attachments: Sequence[Attachment]) -> None:
+    db.executemany(
+        "INSERT INTO attachments (bottle_id, kind, name, path, mime, size) VALUES (?, ?, ?, ?, ?, ?)",
+        [(bottle_id, a.kind, a.name, a.path, a.mime, a.size) for a in attachments],
+    )
 
 
 def _attachment(row: sqlite3.Row) -> Attachment:

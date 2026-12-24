@@ -355,7 +355,6 @@ h3 {
 
 .btn:disabled,
 .row-action:disabled,
-.text-danger:disabled,
 .pager button:disabled {
   opacity: 0.5;
 }
@@ -373,19 +372,6 @@ h3 {
 .row-action:hover:not(:disabled) {
   border-color: var(--primary);
   background: var(--primary-tonal);
-}
-
-.text-danger {
-  border: 0;
-  background: transparent;
-  color: var(--error);
-  font-size: 13px;
-  padding: 4px 8px;
-  border-radius: var(--radius);
-}
-
-.text-danger:hover:not(:disabled) {
-  background: var(--error-tonal);
 }
 
 .badge {
@@ -728,10 +714,6 @@ h3 {
   font-size: 18px;
 }
 
-.detail-head .text-danger {
-  margin-left: auto;
-}
-
 .detail-content {
   margin-top: 14px;
   white-space: pre-wrap;
@@ -832,6 +814,163 @@ h3 {
 .detail-panel > .muted {
   margin-top: 8px;
   font-size: 13px;
+}
+
+/* ---------- 批量管理和编辑 ---------- */
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.row-action.danger-action {
+  color: var(--error);
+}
+
+.row-action.danger-action:hover:not(:disabled) {
+  border-color: var(--error);
+  background: var(--error-tonal);
+}
+
+.list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 12px 0 6px;
+}
+
+.list-head .list-label {
+  margin: 0 4px;
+}
+
+#batch.active {
+  border-color: var(--primary);
+  background: var(--primary-tonal);
+}
+
+.batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: var(--surface-muted);
+  font-size: 13px;
+}
+
+.batch-bar span {
+  margin-right: auto;
+}
+
+.row-check {
+  position: relative;
+  flex: 0 0 16px;
+  height: 16px;
+  border: 1.5px solid var(--border-strong);
+  border-radius: 4px;
+  background: var(--surface);
+}
+
+.bottle-item.active .row-check {
+  border-color: var(--primary);
+  background: var(--primary);
+}
+
+.bottle-item.active .row-check::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 5px;
+  height: 9px;
+  border: solid var(--on-primary);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+.detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.modal-panel.editor-panel {
+  width: min(600px, 100%);
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 14px;
+}
+
+.field-label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.field-label small {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.field-label small.over {
+  color: var(--error);
+}
+
+.field textarea,
+.field input[type="text"] {
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  line-height: 1.6;
+}
+
+.field textarea {
+  resize: vertical;
+}
+
+.field textarea:focus,
+.field input[type="text"]:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: var(--focus);
+}
+
+.field .attachments {
+  width: 100%;
+  margin: 0;
+}
+
+.check-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 14px;
+  font-size: 13px;
+}
+
+.check-field input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--primary);
 }
 
 /* ---------- 弹窗和提示 ---------- */

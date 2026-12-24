@@ -4,7 +4,7 @@ const bridge = window.AstrBotPluginView;
 const $ = (id) => document.getElementById(id);
 const PLATFORMS = {
   aiocqhttp: "QQ", qq_official: "QQ 官方", qq_official_webhook: "QQ 官方", telegram: "Telegram", discord: "Discord",
-  lark: "飞书", dingtalk: "钉钉", slack: "Slack", kook: "KOOK", wecom: "企业微信", weixin_oc: "微信", webchat: "WebChat",
+  lark: "飞书", dingtalk: "钉钉", slack: "Slack", kook: "KOOK", wecom: "企业微信", weixin_oc: "微信", webchat: "WebChat", webui: "面板用户",
 };
 const KINDS = { image: "图片", video: "视频", record: "语音", file: "文件" };
 const TITLES = {
@@ -14,8 +14,11 @@ const TITLES = {
 };
 
 const state = { status: "", q: "", scope: "", sort: "newest", page: 1, selected: null, listRun: 0, detailRun: 0 };
+const checked = new Set(); // 批量管理时选中的编号
+let batching = false;
+let latest = null; // 最近一次列表接口的返回
 let scopeSelect;
-let sortSelect;
+let editorScope;
 
 /** 建元素：el("p", { class: "x", onclick }, ...子节点)。文字都走 textContent，群友写的内容不会被当成 HTML。 */
 function el(tag, props = {}, ...children) {
@@ -74,8 +77,9 @@ async function load() {
     const data = await bridge.apiGet("bottles", { status, q, scope, sort, page });
     if (run !== state.listRun) return; // 已经有更新的一次请求
     state.page = data.page;
+    latest = data;
     renderSummary(data);
-    renderList(data);
+    renderBatch();
   } catch (error) {
     if (run !== state.listRun) return;
     $("list-count").textContent = "读取失败";
@@ -111,7 +115,7 @@ function renderList({ items, total, page, pages }) {
   $("list-count").textContent = `${filtered ? "找到" : "共"} ${total} 个`;
   $("list").replaceChildren(...items.map(row));
   if (!items.length) {
-    const text = filtered ? "没有符合条件的漂流瓶" : state.status === "picked" ? "还没有漂流瓶被捡走" : "海面上空空的，在群里发送「扔漂流瓶」试试";
+    const text = filtered ? "没有符合条件的漂流瓶" : state.status === "picked" ? "还没有漂流瓶被捡走" : "海面上空空的，在群里发送「扔漂流瓶」，或者点右上角新建一个";
     $("list").append(el("p", { class: "empty-list" }, text));
   }
   $("pager").classList.toggle("hidden", pages <= 1);
@@ -126,11 +130,12 @@ function row(bottle) {
   const fate = bottle.picked
     ? el("span", { class: "row-fate" }, "漂了 ", el("b", {}, drifted(bottle)), "，被 ", el("b", {}, bottle.picked.name), " 捡走")
     : el("span", { class: "row-fate" }, "已经漂了 ", el("b", {}, drifted(bottle)));
+  const active = batching ? checked.has(bottle.id) : bottle.id === state.selected;
   return el("button", {
-    type: "button", class: `bottle-item${bottle.id === state.selected ? " active" : ""}`, "data-id": bottle.id,
-    onclick: () => open(bottle.id),
+    type: "button", class: `bottle-item${active ? " active" : ""}`, "data-id": bottle.id, "aria-pressed": batching ? String(active) : undefined,
+    onclick: () => (batching ? toggle(bottle.id) : open(bottle.id)),
   },
-    el("span", { class: "row-head" }, el("span", { class: "row-id" }, `#${bottle.id}`), el("span", { class: "row-name" }, bottle.thrown.name), badge(bottle)),
+    el("span", { class: "row-head" }, batching ? el("span", { class: "row-check", "aria-hidden": "true" }) : null, el("span", { class: "row-id" }, `#${bottle.id}`), el("span", { class: "row-name" }, bottle.thrown.name), badge(bottle)),
     el("span", { class: "row-text" }, bottle.preview ? el("span", { class: "row-preview" }, bottle.preview) : null, ...files),
     el("span", { class: "row-meta" }, el("span", {}, `${bottle.thrown.place} · ${time(bottle.thrown.at)}`), fate));
 }
@@ -174,11 +179,15 @@ function facts(...pairs) {
 }
 
 function renderDetail(bottle, run) {
-  const back = el("button", { type: "button", class: "row-action back", onclick: closeDetail }, "← 返回列表");
-  const remove = el("button", { type: "button", class: "text-danger", onclick: () => askDelete(bottle.id) }, "删除");
+  const action = (text, onclick, extra = "") => el("button", { type: "button", class: `row-action ${extra}`, onclick }, text);
+  const back = action("← 返回列表", closeDetail, "back");
   const nodes = [
     back,
-    el("div", { class: "detail-head" }, el("h3", {}, `${bottle.id} 号漂流瓶`), badge(bottle), remove),
+    el("div", { class: "detail-head" }, el("h3", {}, `${bottle.id} 号漂流瓶`), badge(bottle)),
+    el("div", { class: "detail-actions" },
+      action("编辑", () => openEditor(bottle)),
+      bottle.picked ? action("放回海里", () => askRelease([bottle.id])) : null,
+      action("删除", () => askDelete([bottle.id]), "danger-action")),
     bottle.content ? el("div", { class: "detail-content" }, bottle.content) : null,
   ];
   if (bottle.attachments.length) {
@@ -241,45 +250,222 @@ function closeDetail() {
   document.querySelector(".bottle-item.active")?.classList.remove("active");
 }
 
-// ---------- 删除 ----------
+// ---------- 确认框 ----------
 
-let deleting = null;
+let confirming = null;
 let returnFocus = null;
 
-function askDelete(id) {
-  deleting = id;
+function ask({ title, text, ok, danger, run }) {
+  confirming = run;
   returnFocus = document.activeElement;
-  $("confirm-title").textContent = `删除 ${id} 号漂流瓶？`;
+  $("confirm-title").textContent = title;
+  $("confirm-text").textContent = text;
+  $("confirm-ok").textContent = ok;
+  $("confirm-ok").className = `btn ${danger ? "danger" : "primary"}`;
   $("confirm").classList.remove("hidden");
   $("confirm-cancel").focus();
 }
 
 function closeConfirm() {
-  deleting = null;
+  confirming = null;
   $("confirm").classList.add("hidden");
   returnFocus?.focus();
 }
 
-async function confirmDelete() {
-  const id = deleting;
+async function runConfirm() {
+  const run = confirming;
   $("confirm-ok").disabled = true;
   try {
-    await bridge.apiPost("delete", { id });
+    const message = await run();
     closeConfirm();
-    if (state.selected === id) closeDetail();
-    notify(`${id} 号漂流瓶已删除`, "success");
-    await load();
+    notify(message, "success");
   } catch (error) {
     closeConfirm();
-    notify(error.message || "删除失败", "error");
+    notify(error.message || "操作失败", "error");
   } finally {
     $("confirm-ok").disabled = false;
+  }
+  await reload();
+}
+
+const label = (ids) => (ids.length === 1 ? `${ids[0]} 号漂流瓶` : `选中的 ${ids.length} 个漂流瓶`);
+
+function askDelete(ids) {
+  ask({
+    title: `删除${ids.length === 1 ? " " : ""}${label(ids)}？`, ok: "删除", danger: true,
+    text: "内容和附件都会删掉，不能恢复。扔它和捡到它的人也看不到了",
+    run: async () => {
+      const { count } = await bridge.apiPost("delete", { ids });
+      for (const id of ids) checked.delete(id);
+      if (ids.includes(state.selected)) closeDetail();
+      return ids.length === 1 ? `${ids[0]} 号漂流瓶已删除` : `已删除 ${count} 个漂流瓶`;
+    },
+  });
+}
+
+function askRelease(ids) {
+  ask({
+    title: `把${ids.length === 1 ? " " : ""}${label(ids)}放回海里？`, ok: "放回海里",
+    text: "被谁捡走的记录会清除，之后可以再次被捡到。还在漂的瓶子不受影响",
+    run: async () => {
+      const { count } = await bridge.apiPost("release", { ids });
+      checked.clear();
+      return ids.length === 1 ? `${ids[0]} 号漂流瓶已放回海里` : `已把 ${count} 个漂流瓶放回海里`;
+    },
+  });
+}
+
+// ---------- 批量管理 ----------
+
+function setBatch(on) {
+  batching = on;
+  checked.clear();
+  $("batch").textContent = on ? "退出批量管理" : "批量管理";
+  $("batch").classList.toggle("active", on);
+  $("batch").setAttribute("aria-pressed", String(on));
+  $("batch-bar").classList.toggle("hidden", !on);
+  if (on) closeDetail();
+  renderBatch();
+}
+
+function renderBatch() {
+  if (latest) renderList(latest);
+  $("batch-count").textContent = `已选 ${checked.size} 个`;
+  $("batch-release").disabled = $("batch-delete").disabled = !checked.size;
+  const ids = latest?.items.map((item) => item.id) ?? [];
+  $("batch-all").disabled = !ids.length;
+  $("batch-all").textContent = ids.length && ids.every((id) => checked.has(id)) ? "取消本页" : "选中本页";
+}
+
+function toggle(id) {
+  if (!checked.delete(id)) checked.add(id);
+  renderBatch();
+  document.querySelector(`.bottle-item[data-id="${id}"]`)?.focus();
+}
+
+function togglePage() {
+  const ids = latest.items.map((item) => item.id);
+  const all = ids.every((id) => checked.has(id));
+  for (const id of ids) all ? checked.delete(id) : checked.add(id);
+  renderBatch();
+}
+
+// ---------- 新建和编辑 ----------
+
+let editing = null; // { id, files: [{ id 或 token, name, kind, size }], uploading }
+
+function openEditor(bottle = null) {
+  const limits = latest?.limits;
+  if (!limits) return notify("还没有读取完，请稍后再试", "error");
+  editing = { id: bottle?.id ?? null, files: (bottle?.attachments ?? []).map((item) => ({ ...item })), uploading: 0 };
+  returnFocus = document.activeElement;
+  $("editor-title").textContent = bottle ? `编辑 ${bottle.id} 号漂流瓶` : "新建漂流瓶";
+  $("editor-save").textContent = bottle ? "保存" : "扔进海里";
+  $("editor-content").value = bottle?.content ?? "";
+  $("editor-name").value = bottle?.thrown.name ?? "";
+  $("editor-poke").checked = Boolean(bottle?.poke);
+  $("editor-limits").textContent = `最多 ${limits.images} 张图片，单个文件最大 ${limits.file_mb} MB`;
+  // 没开群隔离时所有群都能捡到，不用选
+  $("editor-scope-field").classList.toggle("hidden", Boolean(bottle) || !latest.isolated);
+  const scopes = latest.summary.scopes.filter((item) => item.scope !== "*");
+  $("editor-scope").replaceChildren(el("option", { value: "*" }, "所有群聊和私聊"), ...scopes.map((item) => el("option", { value: item.scope }, item.name)));
+  editorScope.sync();
+  renderLength();
+  renderEditorFiles();
+  $("editor").classList.remove("hidden");
+  $("editor-content").focus();
+}
+
+function renderLength() {
+  const length = [...$("editor-content").value.trim()].length; // 按字符数，和后端一致
+  $("editor-length").textContent = `${length} / ${latest.limits.text} 字`;
+  $("editor-length").classList.toggle("over", length > latest.limits.text);
+}
+
+function renderEditorFiles() {
+  const rows = editing.files.map((item) => el("div", { class: "attachment" }, el("div", { class: "attachment-row" },
+    el("div", { class: "attachment-info" }, el("strong", { title: item.name }, item.name), el("small", {}, `${KINDS[item.kind]} · ${size(item.size)}`)),
+    el("button", {
+      type: "button", class: "row-action danger-action",
+      onclick: () => {
+        editing.files = editing.files.filter((other) => other !== item);
+        if (item.token) discard([item.token]);
+        renderEditorFiles();
+      },
+    }, "移除"))));
+  $("editor-files").replaceChildren(...rows);
+  $("editor-files").classList.toggle("hidden", !rows.length);
+  const busy = editing.uploading > 0;
+  $("editor-add").disabled = $("editor-save").disabled = busy;
+  $("editor-add").textContent = busy ? `正在上传，还剩 ${editing.uploading} 个…` : "添加图片或文件";
+}
+
+const discard = (tokens) => bridge.apiPost("discard", { tokens }).catch(() => {}); // 清理失败也没关系，后台会定期清
+
+async function uploadFiles(files) {
+  const session = editing;
+  session.uploading = files.length;
+  renderEditorFiles();
+  for (const file of files) {
+    if (session !== editing) return; // 上传途中关掉了编辑框
+    try {
+      if (file.size > latest.limits.file_mb * 1024 * 1024) throw new Error(`单个文件最大 ${latest.limits.file_mb} MB`);
+      const item = await bridge.upload("upload", file);
+      if (session !== editing) {
+        discard([item.token]);
+        return;
+      }
+      session.files.push(item);
+    } catch (error) {
+      if (session !== editing) return;
+      notify(`${file.name} 上传失败：${error.message || "请重试"}`, "error");
+    }
+    session.uploading -= 1;
+    renderEditorFiles();
+  }
+}
+
+function closeEditor(saved = false) {
+  const tokens = editing.files.map((item) => item.token).filter(Boolean);
+  if (!saved && tokens.length) discard(tokens);
+  editing = null;
+  $("editor").classList.add("hidden");
+  returnFocus?.focus();
+}
+
+async function saveEditor(event) {
+  event.preventDefault();
+  if (!editing || editing.uploading) return;
+  const { id, files } = editing;
+  $("editor-form").inert = true; // 保存期间不能取消或再加附件
+  try {
+    const result = await bridge.apiPost("save", {
+      ...(id === null ? { scope: $("editor-scope").value } : { id }),
+      content: $("editor-content").value,
+      sender_name: $("editor-name").value,
+      poke: $("editor-poke").checked,
+      keep: files.filter((item) => !item.token).map((item) => item.id),
+      uploads: files.filter((item) => item.token).map((item) => item.token),
+    });
+    closeEditor(true);
+    notify(id === null ? `${result.id} 号漂流瓶已经扔进海里` : `${id} 号漂流瓶已保存`, "success");
+    if (!batching) state.selected = result.id;
+    await reload();
+  } catch (error) {
+    notify(error.message || "保存失败", "error"); // 留在编辑框里，写好的内容不会丢
+  } finally {
+    $("editor-form").inert = false;
   }
 }
 
 // ---------- 启动 ----------
 
+async function reload() {
+  await Promise.all([load(), state.selected ? open(state.selected) : null]);
+}
+
 function filter(changes) {
+  checked.clear();
   Object.assign(state, changes, { page: 1 });
   load();
 }
@@ -287,12 +473,12 @@ function filter(changes) {
 function turn(step) {
   state.page += step;
   load();
-  $("list").scrollTop = 0;
 }
 
 function bind() {
   scopeSelect = new CustomSelect($("scope"));
-  sortSelect = new CustomSelect($("sort"), { alignRight: true });
+  new CustomSelect($("sort"), { alignRight: true });
+  editorScope = new CustomSelect($("editor-scope"));
   $("nav").addEventListener("click", (event) => {
     const button = event.target.closest("button");
     if (!button) return;
@@ -316,13 +502,29 @@ function bind() {
   $("next").addEventListener("click", () => turn(1));
   $("refresh").addEventListener("click", async () => {
     $("refresh").disabled = true;
-    await Promise.all([load(), state.selected ? open(state.selected) : null]);
+    await reload();
     $("refresh").disabled = false;
   });
   $("confirm-cancel").addEventListener("click", closeConfirm);
-  $("confirm-ok").addEventListener("click", confirmDelete);
+  $("confirm-ok").addEventListener("click", runConfirm);
   $("confirm").addEventListener("click", (event) => event.target === $("confirm") && closeConfirm());
-  document.addEventListener("keydown", (event) => event.key === "Escape" && deleting !== null && closeConfirm());
+  document.addEventListener("keydown", (event) => event.key === "Escape" && confirming && closeConfirm());
+
+  $("batch").addEventListener("click", () => setBatch(!batching));
+  $("batch-all").addEventListener("click", togglePage);
+  $("batch-release").addEventListener("click", () => askRelease([...checked]));
+  $("batch-delete").addEventListener("click", () => askDelete([...checked]));
+
+  $("create").addEventListener("click", () => openEditor());
+  $("editor-form").addEventListener("submit", saveEditor);
+  $("editor-cancel").addEventListener("click", () => closeEditor());
+  $("editor-content").addEventListener("input", renderLength);
+  $("editor-add").addEventListener("click", () => $("editor-input").click());
+  $("editor-input").addEventListener("change", (event) => {
+    const files = [...event.target.files];
+    event.target.value = ""; // 同一个文件移除后还能再选
+    if (files.length) uploadFiles(files);
+  });
 }
 
 async function start() {
@@ -335,7 +537,7 @@ async function start() {
   await bridge.ready();
   bridge.onContext((context) => {
     if (typeof context?.isDark === "boolean") document.documentElement.dataset.theme = context.isDark ? "dark" : "light";
-    document.title = bridge.t("views.dashboard.title", "漂流瓶");
+    document.title = bridge.t("views.dashboard.title", "漂流瓶管理");
   });
   await load();
 }

@@ -132,23 +132,54 @@ class MediaFolder:
         part = self.root / f"{uuid.uuid4().hex}.part"
         try:
             await _fetch(event, component, kind, part, limit)
-            size = part.stat().st_size
-            if not size:
-                raise MediaError("文件是空的")
-            name = _display_name(component, kind)
-            if kind == "image":
-                suffix = await asyncio.to_thread(_image_suffix, part)
-                name = f"{Path(name).stem or '图片'}{suffix}"
-            else:
-                suffix = Path(name).suffix.lower()
-                suffix = suffix if re.fullmatch(r"\.[a-z0-9]{1,10}", suffix) else ""
-            final = part.with_suffix(suffix)
-            part.rename(final)
+            return self.commit(await _describe(part, kind, _display_name(component, kind)))
         except BaseException:
             part.unlink(missing_ok=True)
             raise
-        mime = mimetypes.guess_type(f"x{suffix}")[0] or "application/octet-stream"
-        return Attachment(kind, name, final.name, mime, size)
+
+    async def stage(self, upload: Any, limit: int) -> Attachment:
+        """暂存管理页面上传的文件，调用 commit 后才算正式保存；没保存的重启后自动清理。"""
+        part = self.root / f"{uuid.uuid4().hex}.part"
+        try:
+            size = 0
+            with part.open("wb") as output:
+                while chunk := await upload.read(MB):
+                    size += len(chunk)
+                    if size > limit:
+                        raise _too_large(limit)
+                    await asyncio.to_thread(output.write, chunk)
+            name = _clean_name(upload.filename or "") or DEFAULT_NAMES["file"]
+            kind = (mimetypes.guess_type(name)[0] or "").partition("/")[0]
+            if kind == "image":
+                try:
+                    return await _describe(part, "image", name)
+                except MediaError:  # SVG 之类发不了图片消息的，按普通文件处理
+                    kind = "file"
+            return await _describe(part, "video" if kind == "video" else "file", name)
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
+
+    def commit(self, staged: Attachment) -> Attachment:
+        (self.root / staged.path).with_suffix(".part").rename(self.root / staged.path)
+        return staged
+
+    def discard(self, staged: Attachment) -> None:
+        (self.root / staged.path).with_suffix(".part").unlink(missing_ok=True)
+
+
+async def _describe(part: Path, kind: str, name: str) -> Attachment:
+    size = part.stat().st_size
+    if not size:
+        raise MediaError("文件是空的")
+    if kind == "image":
+        suffix = await asyncio.to_thread(_image_suffix, part)
+        name = f"{Path(name).stem or '图片'}{suffix}"
+    else:
+        suffix = Path(name).suffix.lower()
+        suffix = suffix if re.fullmatch(r"\.(?!part$)[a-z0-9]{1,10}", suffix) else ""
+    mime = mimetypes.guess_type(f"x{suffix}")[0] or "application/octet-stream"
+    return Attachment(kind, name, part.with_suffix(suffix).name, mime, size)
 
 
 def _display_name(component: Any, kind: str) -> str:
@@ -158,12 +189,14 @@ def _display_name(component: Any, kind: str) -> str:
         raw = component.file or ""
         if "://" in raw or raw.startswith("data:"):
             raw = ""
+    return _clean_name(raw) or DEFAULT_NAMES[kind]
+
+
+def _clean_name(raw: str) -> str:
     name = re.split(r"[\\/]", raw)[-1]
     name = re.sub(r'[\x00-\x1f\x7f<>:"|?*]', "", name).strip(" .")
-    if not name:
-        return DEFAULT_NAMES[kind]
     path = Path(name)
-    return f"{path.stem[:100]}{path.suffix[:20]}"
+    return f"{path.stem[:100]}{path.suffix[:20]}" if name else ""
 
 
 def _image_suffix(path: Path) -> str:

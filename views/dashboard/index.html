@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
     <link rel="icon" href="data:," />
-    <title>漂流瓶</title>
+    <title>漂流瓶管理</title>
     <script>
       (function () {
         var param = new URLSearchParams(window.location.search).get("theme");
@@ -18,7 +18,7 @@
   </head>
   <body>
     <div class="app-shell">
-      <aside class="side-nav" aria-label="漂流瓶导航">
+      <aside class="side-nav" aria-label="漂流瓶管理导航">
         <div class="brand">
           <div class="brand-orb" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
@@ -31,7 +31,7 @@
           </div>
           <div>
             <p class="eyebrow">DRIFT BOTTLE</p>
-            <h1>漂流瓶</h1>
+            <h1>漂流瓶管理</h1>
           </div>
         </div>
         <nav id="nav" class="nav-list" aria-label="按状态查看">
@@ -60,7 +60,10 @@
             <h2 id="page-title">全部漂流瓶</h2>
             <p id="page-hint">每个瓶子的内容、去向和漂了多久</p>
           </div>
-          <button id="refresh" class="btn tonal" type="button">刷新</button>
+          <div class="header-actions">
+            <button id="refresh" class="btn tonal" type="button">刷新</button>
+            <button id="create" class="btn primary" type="button">新建漂流瓶</button>
+          </div>
         </header>
 
         <section class="metrics" aria-label="漂流瓶概况">
@@ -87,7 +90,16 @@
                 </select>
               </div>
             </div>
-            <p id="list-count" class="list-label" aria-live="polite">正在读取…</p>
+            <div class="list-head">
+              <p id="list-count" class="list-label" aria-live="polite">正在读取…</p>
+              <button id="batch" class="row-action" type="button" aria-pressed="false">批量管理</button>
+            </div>
+            <div id="batch-bar" class="batch-bar hidden">
+              <span id="batch-count">已选 0 个</span>
+              <button id="batch-all" class="row-action" type="button">选中本页</button>
+              <button id="batch-release" class="row-action" type="button">放回海里</button>
+              <button id="batch-delete" class="row-action danger-action" type="button">删除</button>
+            </div>
             <div id="list" class="bottle-list"></div>
             <div id="pager" class="pager hidden">
               <button id="prev" class="row-action" type="button">上一页</button>
@@ -103,12 +115,41 @@
     <div id="confirm" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
       <div class="panel modal-panel">
         <h3 id="confirm-title"></h3>
-        <p>瓶子的内容和附件都会删掉，不能恢复。扔它和捡到它的人也看不到了</p>
+        <p id="confirm-text"></p>
         <div class="modal-actions">
           <button id="confirm-cancel" class="row-action" type="button">取消</button>
           <button id="confirm-ok" class="btn danger" type="button">删除</button>
         </div>
       </div>
+    </div>
+
+    <div id="editor" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="editor-title">
+      <form id="editor-form" class="panel modal-panel editor-panel">
+        <h3 id="editor-title"></h3>
+        <label class="field" for="editor-content">
+          <span class="field-label">内容 <small id="editor-length"></small></span>
+          <textarea id="editor-content" rows="8" placeholder="写点什么"></textarea>
+        </label>
+        <div class="field">
+          <span class="field-label">附件 <small id="editor-limits"></small></span>
+          <div id="editor-files" class="attachments"></div>
+          <button id="editor-add" class="row-action" type="button">添加图片或文件</button>
+          <input id="editor-input" type="file" multiple class="hidden" aria-label="选择附件" />
+        </div>
+        <label class="field" for="editor-name">
+          <span class="field-label">扔瓶子的人</span>
+          <input id="editor-name" type="text" maxlength="50" placeholder="捡到的人会看到这个昵称，留空显示为匿名" />
+        </label>
+        <div id="editor-scope-field" class="field">
+          <span class="field-label">谁能捡到</span>
+          <select id="editor-scope" aria-label="谁能捡到"></select>
+        </div>
+        <label class="check-field"><input id="editor-poke" type="checkbox" /> 捡到时戳一戳对方（仅 QQ）</label>
+        <div class="modal-actions">
+          <button id="editor-cancel" class="row-action" type="button">取消</button>
+          <button id="editor-save" class="btn primary" type="submit">保存</button>
+        </div>
+      </form>
     </div>
     <div id="snackbar" class="snackbar hidden" role="status"></div>
     <script type="module" src="./app.js?v=1.0.0"></script>

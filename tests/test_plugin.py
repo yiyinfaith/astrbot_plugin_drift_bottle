@@ -258,6 +258,60 @@ async def test_concurrent_picks_never_share(plugin):
     assert plugin.store.remaining(main.User("aiocqhttp", "1", ""), None) == (0, 0)
 
 
+# ---------- 内容太长 ----------
+
+
+async def test_long_bottle_is_forwarded_in_group(plugin, picture, server):
+    reply = Comp.Reply(id=1, chain=[Comp.File(name="a.zip", url=f"{server}/ok")])
+    chain = [reply, Comp.Plain("/扔漂流瓶 " + "长" * 4500), Comp.Image.fromFileSystem(str(picture))]
+    await run(plugin.throw_bottle, Event(chain=chain))
+    event, _ = await pick(plugin)
+    forward, archive = event.sent
+    contents = [node.content[0] for node in forward[0].nodes]
+    assert {node.uin for node in forward[0].nodes} == {"999"}
+    assert "".join(c.text for c in contents[:-1]).count("长") == 4500
+    assert all(len(c.text) <= 2000 for c in contents[:-1]) and isinstance(contents[-1], Comp.Image)
+    assert isinstance(archive[0], Comp.File)
+
+
+async def test_when_to_forward(make):
+    async def forwarded(plugin, text, **kwargs):
+        await throw(plugin, text)
+        event, _ = await pick(plugin, **kwargs)
+        return isinstance(event.sent[0][0], Comp.Nodes)
+
+    plugin = make()
+    assert not await forwarded(plugin, "短")
+    assert await forwarded(plugin, "长" * 600)
+    assert await forwarded(plugin, "行\n" * 40 + "行")
+    assert not await forwarded(plugin, "长" * 600, group="")
+    assert not await forwarded(plugin, "长" * 600, platform="telegram")
+    assert not await forwarded(make(forward_length=0), "长" * 600)
+
+
+async def test_forward_failure_falls_back(plugin, picture):
+    chain = [Comp.Plain("/扔漂流瓶 " + "长" * 600), Comp.Image.fromFileSystem(str(picture))]
+    await run(plugin.throw_bottle, Event(chain=chain))
+    event = Event(user="2")
+    event.fail = lambda chain: isinstance(chain[0], Comp.Nodes)
+    assert await run(plugin.pick_bottle, event) == ""
+    assert [[type(c) for c in chain] for chain in event.sent] == [[Comp.Plain, Comp.Image]]
+
+
+async def test_discord_splits_long_text(plugin):
+    await throw(plugin, "长" * 4500)
+    event, _ = await pick(plugin, platform="discord")
+    texts = [chain[0].text for chain in event.sent]
+    assert len(texts) == 3 and all(len(t) <= 1900 for t in texts) and "".join(texts).count("长") == 4500
+
+
+async def test_long_replies_are_forwarded(make):
+    plugin = make(help_text="帮助" * 300)
+    results = [r async for r in plugin.bottle_help(Event())]
+    assert isinstance(results[0].chain[0], Comp.Nodes)
+    assert await run(plugin.bottle_help, Event(group="")) == "帮助" * 300
+
+
 # ---------- 群隔离 ----------
 
 
@@ -375,11 +429,112 @@ async def test_web_api(plugin, picture, server):
         await plugin.web.preview({"id": by_kind["file"]["id"]})
     assert Path((await plugin.web.file({"id": by_kind["file"]["id"]}))[1]).is_file()
 
-    assert await plugin.web.delete({"id": 1}) == {"deleted": 1}
+    assert await plugin.web.delete({"ids": [1, 1, 99]}) == {"count": 1}
     assert files(plugin) == []
-    for call in (plugin.web.delete({"id": 1}), plugin.web.bottle({"id": 1}), plugin.web.file({"id": 1})):
+    for call in (
+        plugin.web.delete({"ids": [1]}),
+        plugin.web.delete({}),
+        plugin.web.bottle({"id": 1}),
+        plugin.web.file({"id": 1}),
+    ):
         with pytest.raises(main.WebError):
             await call
+
+
+class Upload:
+    def __init__(self, filename, data):
+        self.filename, self.data = filename, data
+
+    async def read(self, size=-1):
+        chunk, self.data = self.data[:size], self.data[size:]
+        return chunk
+
+
+async def refused(call, text):
+    with pytest.raises(main.WebError, match=text) as caught:
+        await call
+    assert_no_full_stop(str(caught.value))
+
+
+async def test_web_create_and_edit(plugin):
+    web = plugin.web
+    photo = await web.upload(Upload("照片.jpg", PNG))
+    archive = await web.upload(Upload("../a.part", b"zip"))
+    svg = await web.upload(Upload("a.svg", b"<svg/>"))
+    assert [x["kind"] for x in (photo, archive, svg)] == ["image", "file", "file"]
+    assert (photo["name"], archive["name"]) == ("照片.png", "a.part")
+    tokens = [photo["token"], archive["token"]]
+    await web.discard({"tokens": [svg["token"]]})
+    created = await web.save({"content": " 来自页面 ", "sender_name": "", "poke": True, "uploads": tokens}, "root")
+    bottle = plugin.store.get(created["id"])
+    assert (bottle.content, bottle.sender, bottle.poke) == ("来自页面", main.User("webui", "root", "匿名"), True)
+    assert len(files(plugin)) == 2 and all(plugin.folder.path(a).is_file() for a in bottle.attachments)
+    await refused(web.save({"content": "x", "uploads": tokens}, "root"), "已经失效")
+
+    keep = [a.id for a in bottle.attachments if a.kind == "file"]
+    extra = await web.upload(Upload("片.mp4", b"video"))
+    body = {"id": bottle.id, "content": "改过", "sender_name": "船长", "keep": keep, "uploads": [extra["token"]]}
+    assert await web.save(body, "root") == {"id": bottle.id}
+    changed = plugin.store.get(bottle.id)
+    assert (changed.content, changed.sender.name, changed.poke) == ("改过", "船长", False)
+    assert [a.kind for a in changed.attachments] == ["file", "video"]
+    assert files(plugin) == sorted(a.path for a in changed.attachments)
+    await refused(web.save({"id": bottle.id, "content": " "}, "root"), "不能是空的")
+    await refused(web.save({"id": 99, "content": "x"}, "root"), "已经不在了")
+    assert len(files(plugin)) == 2
+    event, _ = await pick(plugin)
+    assert "来自：船长" in event.sent[0][0].text
+
+
+async def test_web_limits(make):
+    plugin = make(max_text_length=5, max_images=1, max_file_size_mb=1, max_storage_mb=1)
+    web = plugin.web
+    await refused(web.save({"content": "一二三四五六"}, "root"), "最多 5 字")
+    await refused(web.upload(Upload("a.bin", b"x" * 1048577)), "最大 1 MB")
+    await refused(web.upload(Upload("a.bin", b"")), "空的")
+    images = [(await web.upload(Upload("a.png", PNG)))["token"] for _ in range(2)]
+    await refused(web.save({"uploads": images}, "root"), "最多 1 张")
+    await web.upload(Upload("a.bin", b"x" * 700000))
+    await refused(web.upload(Upload("b.bin", b"x" * 700000)), "满了")
+    assert len(files(plugin)) == 3
+    # 过期的暂存附件在下次上传时清掉
+    web._staged = {token: (item, at - 4000) for token, (item, at) in web._staged.items()}
+    await web.upload(Upload("c.bin", b"x"))
+    assert len(files(plugin)) == 1
+    # 上限调小以前的瓶子，内容没动时照样能改别的
+    old = plugin.store.add(
+        main.User("aiocqhttp", "1", "小明"), main.Place("aiocqhttp:1", "1"), "一二三四五六", False, []
+    )
+    await web.save({"id": old, "content": "一二三四五六", "sender_name": "新名字"}, "root")
+    await refused(web.save({"id": old, "content": "一二三四五六七"}, "root"), "最多 5 字")
+
+
+async def test_web_release_and_delete_many(plugin):
+    for i in range(4):
+        await throw(plugin, str(i))
+    await pick(plugin)
+    assert await plugin.web.release({"ids": [1, 2, 3, 4]}) == {"count": 1}
+    assert plugin.store.summary()["floating"] == 4
+    await refused(plugin.web.release({"ids": [1]}), "还在海里")
+    assert await plugin.web.delete({"ids": [1, 2, 3]}) == {"count": 3}
+    assert plugin.store.summary()["total"] == 1
+
+
+async def test_web_bottle_with_isolation(make):
+    plugin = make(group_isolation=True)
+    await throw(plugin, "占位", user="2", group="100")
+    await plugin.web.save({"content": "都能捡"}, "root")
+    await plugin.web.save({"content": "只给一群", "scope": "aiocqhttp:100"}, "root")
+    await refused(plugin.web.save({"content": "x", "scope": "aiocqhttp:404"}, "root"), "找不到这个群")
+    assert "漂着 1 个" in await run(plugin.remaining_bottles, Event(user="2", group="200"))
+    assert "都能捡" in (await pick(plugin, group="200"))[0].sent[0][0].text
+    # 在哪个群捡到的，就在哪个群里能查到
+    assert "捡到的漂流瓶：1 个" in await run(plugin.my_bottles, Event(user="2", group="200"), "")
+    event = Event(user="2", group="200")
+    await run(plugin.my_bottles, event, "2")
+    assert "都能捡" in event.sent[0][0].text
+    assert "没有扔过或捡到过" in await run(plugin.my_bottles, Event(user="2", group="100"), "2")
+    assert "只给一群" in (await pick(plugin, group="100"))[0].sent[0][0].text
 
 
 async def test_data_survives_reload(make):

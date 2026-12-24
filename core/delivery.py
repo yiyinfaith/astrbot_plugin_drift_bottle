@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from datetime import tzinfo
 from typing import Any
 
@@ -10,12 +11,13 @@ from astrbot.api import logger
 from astrbot.api.event import MessageChain
 
 from . import texts
+from .longtext import fold, split
 from .media import MediaFolder
 from .store import Attachment, Bottle
 
 
-async def deliver(event: Any, bottle: Bottle, title: str, tz: tzinfo | None, folder: MediaFolder) -> None:
-    """文字和图片一起发，其他文件逐个发。
+async def deliver(event: Any, bottle: Bottle, title: str, tz: tzinfo | None, folder: MediaFolder, limit: int) -> None:
+    """文字和图片一起发，其他文件逐个发；群里文字超过 limit 字时用合并转发。
 
     文字都发不出去时抛出异常；只是附件没发出去时提示群友可以重新取。
     """
@@ -23,20 +25,31 @@ async def deliver(event: Any, bottle: Bottle, title: str, tz: tzinfo | None, fol
     missing: list[Attachment] = []
     for item in bottle.attachments:
         (present if folder.path(item).is_file() else missing).append(item)
-    head: list[Any] = [Comp.Plain(texts.card(bottle, title, tz, missing))]
+    platform = event.get_platform_name()
+    # Discord 会截断超过 2000 字的消息，先把前面的部分发出去
+    *opening, last = split(texts.card(bottle, title, tz, missing), 1900 if platform == "discord" else sys.maxsize)
+    head: list[Any] = [Comp.Plain(last)]
     images = [Comp.Image.fromFileSystem(str(folder.path(a))) for a in present if a.kind == "image"]
     # QQ 官方接口一条消息只能带一张图
-    together = 1 if event.get_platform_name().startswith("qq_official") else len(images)
+    together = 1 if platform.startswith("qq_official") else len(images)
     failed: list[str] = []
-    try:
-        await event.send(_chain([*head, *images[:together]]))
-    except Exception as exc:
-        if not images:
-            raise
-        logger.warning(f"[漂流瓶] {bottle.id} 号瓶子带图发送失败，改为只发文字：{exc}")
-        await event.send(_chain(head))
-        failed.append("图片")
-        images = []
+    for piece in opening:
+        await event.send(_chain([Comp.Plain(piece)]))
+    # 依次尝试：合并转发、直接发、只发文字
+    attempts = [fold(event, [*head, *images], limit), [*head, *images[:together]], head if images else None]
+    attempts = [attempt for attempt in attempts if attempt]
+    for index, attempt in enumerate(attempts):
+        try:
+            await event.send(_chain(attempt))
+        except Exception as exc:
+            if attempt is attempts[-1]:
+                raise
+            logger.warning(f"[漂流瓶] {bottle.id} 号瓶子发送失败，换一种方式再发：{exc}")
+            continue
+        if images and index and attempt is head:
+            failed.append("图片")
+            images = []
+        break
     for image in images[together:]:
         if not await _try_send(event, bottle, image):
             failed.append("图片")

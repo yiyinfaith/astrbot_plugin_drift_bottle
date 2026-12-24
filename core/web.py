@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .media import MB, MediaFolder
-from .store import SORTS, Attachment, Bottle, BottleStore
+from .media import MB, MediaError, MediaFolder
+from .store import EVERYWHERE, SORTS, Attachment, Bottle, BottleStore, Place, User
 
 PAGE_SIZE = 20
 PREVIEW_LIMIT = 20 * MB
+STAGED_SECONDS = 3600
 PREVIEW_TYPES = {
     "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif",
     "video/mp4", "video/webm",
@@ -26,8 +29,18 @@ class WebError(Exception):
         self.status = status
 
 
+@dataclass(frozen=True)
+class Limits:
+    text: int
+    images: int
+    file_mb: int
+    storage_mb: int  # 0 为不限制
+
+
 class WebApi:
-    def __init__(self, store: BottleStore, folder: MediaFolder, *, isolated: bool) -> None:
+    def __init__(self, store: BottleStore, folder: MediaFolder, limits: Limits, *, isolated: bool) -> None:
+        self._limits = limits
+        self._staged: dict[str, tuple[Attachment, float]] = {}
         self._store = store
         self._folder = folder
         self._isolated = isolated
@@ -54,6 +67,7 @@ class WebApi:
             "pages": pages,
             "summary": await asyncio.to_thread(self._store.summary),
             "isolated": self._isolated,
+            "limits": {"text": self._limits.text, "images": self._limits.images, "file_mb": self._limits.file_mb},
         }
 
     async def bottle(self, query: Mapping[str, Any]) -> dict[str, Any]:
@@ -80,13 +94,113 @@ class WebApi:
             raise WebError("文件已经不在了", 404)
         return item, self._folder.path(item)
 
-    async def delete(self, body: Any) -> dict[str, Any]:
-        bottle_id = _int(body.get("id") if isinstance(body, dict) else None)
-        paths = await asyncio.to_thread(self._store.delete, bottle_id)
-        if paths is None:
-            raise WebError("这个漂流瓶已经不在了", 404)
+    # ---------- 修改 ----------
+
+    async def delete(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        count, paths = await asyncio.to_thread(self._store.delete, *_ids(body.get("ids")))
         await asyncio.to_thread(self._folder.remove, paths)
-        return {"deleted": bottle_id}
+        if not count:
+            raise WebError("这些漂流瓶已经不在了", 404)
+        return {"count": count}
+
+    async def release(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        count = await asyncio.to_thread(self._store.release, *_ids(body.get("ids")))
+        if not count:
+            raise WebError("没有可以放回的漂流瓶，它们都还在海里")
+        return {"count": count}
+
+    async def upload(self, upload: Any) -> dict[str, Any]:
+        """暂存一个附件，保存漂流瓶时用返回的 token 引用。"""
+        for token, (_, at) in list(self._staged.items()):
+            if time.monotonic() - at > STAGED_SECONDS:
+                self._discard(token)
+        try:
+            item = await self._folder.stage(upload, self._limits.file_mb * MB)
+        except MediaError as exc:
+            raise WebError(str(exc)) from exc
+        token = Path(item.path).stem
+        self._staged[token] = (item, time.monotonic())
+        try:
+            await self._check_storage()
+        except WebError:
+            self._discard(token)
+            raise
+        return {"token": token, "kind": item.kind, "name": item.name, "size": item.size}
+
+    async def discard(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        for token in _list(body.get("tokens")):
+            self._discard(str(token))
+        return {}
+
+    def _discard(self, token: str) -> None:
+        if entry := self._staged.pop(token, None):
+            self._folder.discard(entry[0])
+
+    async def _check_storage(self) -> None:
+        if limit := self._limits.storage_mb * MB:
+            staged = sum(item.size for item, _ in self._staged.values())
+            if await asyncio.to_thread(self._store.stored_bytes) + staged > limit:
+                raise WebError("附件总空间满了，请先删除一些漂流瓶，或在插件配置里调大上限")
+
+    async def save(self, body: Mapping[str, Any], username: str) -> dict[str, Any]:
+        """新建或修改漂流瓶；body 里有 id 时是修改。"""
+        old: Bottle | None = None
+        if body.get("id") is not None:
+            old = await asyncio.to_thread(self._store.get, _int(body.get("id")))
+            if old is None:
+                raise WebError("这个漂流瓶已经不在了", 404)
+        content = str(body.get("content") or "").strip()
+        name = " ".join(str(body.get("sender_name") or "").split())[:50] or "匿名"
+        poke = body.get("poke") is True
+        keep = {_int(x) for x in _list(body.get("keep"))}
+        kept = [a for a in old.attachments if a.id in keep] if old else []
+        tokens = list(dict.fromkeys(str(x) for x in _list(body.get("uploads"))))
+        if any(token not in self._staged for token in tokens):
+            raise WebError("上传的附件已经失效，请重新上传")
+        added = [self._staged[token][0] for token in tokens]
+        if not content and not kept and not added:
+            raise WebError("漂流瓶不能是空的，请写点内容或添加附件")
+        # 上限调小以后，旧瓶子没动过的部分照样能保存
+        if len(content) > self._limits.text and not (old and content == old.content):
+            raise WebError(f"内容太长了，最多 {self._limits.text} 字，现在有 {len(content)} 字")
+        images = sum(a.kind == "image" for a in [*kept, *added])
+        if images > self._limits.images and any(a.kind == "image" for a in added):
+            raise WebError(f"图片太多了，每个瓶子最多 {self._limits.images} 张，现在有 {images} 张")
+        place = Place("", "") if old else await self._target(str(body.get("scope") or EVERYWHERE))
+
+        try:
+            for token in tokens:
+                self._folder.commit(self._staged.pop(token)[0])
+            if old is None:
+                user = User("webui", username, name)
+                bottle_id = await asyncio.to_thread(self._store.add, user, place, content, poke, added)
+                return {"id": bottle_id}
+            dropped = await asyncio.to_thread(
+                self._store.update,
+                old.id,
+                content=content,
+                sender_name=name,
+                poke=poke,
+                keep=[a.id for a in kept],
+                added=added,
+            )
+            if dropped is None:
+                raise WebError("这个漂流瓶已经不在了", 404)
+        except BaseException:
+            await asyncio.to_thread(self._folder.remove, [a.path for a in added])
+            raise
+        await asyncio.to_thread(self._folder.remove, dropped)
+        return {"id": old.id}
+
+    async def _target(self, scope: str) -> Place:
+        if scope == EVERYWHERE:
+            return Place(EVERYWHERE, "管理页面")
+        for item in (await asyncio.to_thread(self._store.summary))["scopes"]:
+            if item["scope"] == scope:
+                return Place(scope, item["name"])
+        raise WebError("找不到这个群，请刷新后再选")
+
+    # ---------- 输出 ----------
 
     def _row(self, bottle: Bottle) -> dict[str, Any]:
         picked = None
@@ -121,6 +235,17 @@ def _previewable(item: Attachment) -> bool:
 
 def _person(user: Any) -> dict[str, str]:
     return {"name": user.name, "user_id": user.id, "platform": user.platform}
+
+
+def _list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _ids(value: Any) -> list[int]:
+    ids = [_int(x) for x in _list(value)][:500]
+    if not ids:
+        raise WebError("请先选择漂流瓶")
+    return ids
 
 
 def _int(value: Any, default: int = 0) -> int:

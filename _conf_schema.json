@@ -9,6 +9,12 @@
     "type": "int",
     "description": "文字长度上限",
     "hint": "每个漂流瓶最多多少字",
+    "default": 5000
+  },
+  "forward_length": {
+    "type": "int",
+    "description": "转发消息字数",
+    "hint": "在 QQ 群里，内容超过这个字数或 30 行时改用转发消息发送，避免刷屏。填 0 不使用转发消息",
     "default": 500
   },
   "max_images": {
