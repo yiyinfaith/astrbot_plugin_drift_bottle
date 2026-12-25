@@ -128,7 +128,7 @@ def card(bottle: Bottle, title: str, tz: tzinfo | None, missing: list[Attachment
     if missing:
         lines.append(f"（有 {len(missing)} 个附件已经丢失）")
     if bottle.cleaned:
-        lines.append(f"（有 {bottle.cleaned} 个附件保存到期，已经清理）")
+        lines.append(f"（有 {bottle.cleaned} 个附件已经清理）")
     if bottle.replies:
         lines += ["", f"💌 回应（{len(bottle.replies)} 条）"]
         lines += [f"{note.author.name}（{when(note.at, tz)}）：{note.content}" for note in bottle.replies[-20:]]

@@ -123,10 +123,19 @@ class WebApi:
 
     # ---------- 修改 ----------
 
-    async def leave(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        """处理已经搬空的旧存储桶。"""
+    async def clear_local(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """删除本地数据；everything 是页面上看到的情况，对不上时不删。"""
         try:
-            await self._vault.leave(str(body.get("key") or ""), delete=body.get("delete") is True)
+            return {"count": await self._vault.clear_local(everything=body.get("everything") is True)}
+        except BucketError as exc:
+            raise WebError(str(exc)) from exc
+
+    async def leave(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """处理旧存储桶。"""
+        try:
+            await self._vault.leave(
+                str(body.get("key") or ""), delete=body.get("delete") is True, abandon=body.get("abandon") is True
+            )
         except BucketError as exc:
             raise WebError(str(exc)) from exc
         return {}

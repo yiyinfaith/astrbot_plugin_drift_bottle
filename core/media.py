@@ -149,12 +149,18 @@ class MediaFolder:
             drop(leftover)
 
     def path(self, attachment: Attachment) -> Path:
-        return self.root / attachment.path
+        return self._inside(attachment.path)
+
+    def _inside(self, name: str) -> Path:
+        """文件名可能来自存储桶里的数据，能写桶的人不能借此读写附件目录以外的文件。"""
+        if not re.fullmatch(r"[\w-][\w.-]*", name):
+            raise OSError("附件的文件名不对")
+        return self.root / name
 
     def remove(self, paths: list[str]) -> None:
         for name in paths:
             try:
-                (self.root / name).unlink(missing_ok=True)
+                self._inside(name).unlink(missing_ok=True)
             except OSError as exc:
                 logger.warning(f"[漂流瓶] 删除附件 {name} 失败：{exc}")
 

@@ -126,7 +126,7 @@
       "access_key": {
         "type": "string",
         "description": "Access Key",
-        "hint": "有的服务商叫 AccessKey ID 或 SecretId，Azure 填存储账户名。建议单独创建一个只能读写这个桶的密钥",
+        "hint": "有的服务商叫 AccessKey ID 或 SecretId，Azure 填存储账户名。建议单独创建一个只能用这个桶的密钥，要有读、写、删除和列出文件的权限",
         "default": ""
       },
       "secret_key": {

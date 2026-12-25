@@ -7,7 +7,7 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -214,6 +214,7 @@ async def settle[T](write: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         except asyncio.CancelledError:
             cancelled = True
     if cancelled and (current := asyncio.current_task()):  # 写入出错时也不能把取消弄丢，否则停不下来
+        current.uncancel()  # 取消的次数要和原来一样，asyncio.timeout 靠它分清是不是自己超时
         current.cancel()
     return task.result()
 
@@ -247,7 +248,8 @@ class BottleStore:
             self._db.close()
 
     @contextmanager
-    def _write(self) -> Iterator[sqlite3.Connection]:
+    def _write(self, *, keep: bool = True) -> Iterator[sqlite3.Connection]:
+        """keep=False 时先不暂存到 unsaved，只用于丢了也能重新做的记录，搬大量附件时才不会反复写整个数据库。"""
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -260,10 +262,17 @@ class BottleStore:
             if self.local:
                 return
             try:
-                self._keep()
+                if keep:
+                    self._keep()
             except (OSError, sqlite3.Error) as exc:  # 内存里已经改好了，马上就会上传
                 logger.warning(f"[漂流瓶] 暂存没上传的改动失败：{exc}")
         self.changed()
+
+    def keep(self) -> None:
+        """把还没上传的改动暂存到 unsaved，失败时抛出异常。"""
+        with self._lock:
+            if self.dirty:
+                self._keep()
 
     # ---------- 数据存在哪 ----------
 
@@ -281,11 +290,11 @@ class BottleStore:
         """(这份数据的编号, 搬过几次家)。编号搬到哪都不变，用来分清桶里的是不是同一份、哪份更新。"""
         return tuple(self._all("SELECT id, moves FROM library")[0])
 
-    def identify(self, path: Path) -> tuple[str, int]:
-        """从存储桶下载的那份数据的编号和搬家次数。"""
+    def identify(self, path: Path) -> tuple[str, int, str]:
+        """从存储桶下载的那份数据的编号、搬家次数，和上传时存在哪个桶。"""
         db, _ = _read(path)
         try:
-            return tuple(db.execute("SELECT id, moves FROM library").fetchone())
+            return tuple(db.execute("SELECT id, moves, home FROM library").fetchone())
         finally:
             db.close()
 
@@ -296,6 +305,15 @@ class BottleStore:
 
     def empty(self) -> bool:
         return not self._all("SELECT 1 FROM bottles UNION ALL SELECT 1 FROM bans LIMIT 1")
+
+    def wipe(self) -> tuple[int, list[str]]:
+        """清空全部漂流瓶、黑名单和次数，返回 (删了几个, 要清理的附件路径)。"""
+        with self._write() as db:
+            paths = [row["path"] for row in db.execute("SELECT path FROM attachments")]
+            count = db.execute("SELECT COUNT(*) FROM bottles").fetchone()[0]
+            for table in ("bottles", "bans", "usage"):
+                db.execute(f"DELETE FROM {table}")
+        return count, paths
 
     def load(self, path: Path) -> None:
         """读入从存储桶下载的，或上次没来得及上传的数据。"""
@@ -352,14 +370,19 @@ class BottleStore:
             self.local = True
             self._discard_unsaved()
 
-    def adopt(self, path: Path, home: str, commit: Callable[[], None]) -> None:
+    def adopt(self, path: Path, home: str, known: set[str], commit: Callable[[], None]) -> None:
         """本地还是空的，直接接着用桶里已有的数据，例如换了服务器或重装以后。"""
         with self._lock:
+            if not self.empty():
+                raise sqlite3.DatabaseError("刚刚有人扔了漂流瓶")
             memory, _ = _read(path)
-            for table in ("attachments", "trash"):  # 桶的地址可能换了写法
-                memory.execute(
-                    f"UPDATE OR IGNORE {table} SET home = ? WHERE home = (SELECT home FROM library)", (home,)
-                )
+            stated = memory.execute("SELECT home FROM library").fetchone()[0]
+            if stated not in known:  # 同一个桶换了写法
+                for table in ("attachments", "trash"):
+                    memory.execute(f"UPDATE OR REPLACE {table} SET home = ? WHERE home = ?", (home, stated))
+            # 以前的桶里还没删的文件不能忘
+            rubbish = [tuple(row) for row in self._db.execute("SELECT path, home FROM trash")]
+            memory.executemany("INSERT OR IGNORE INTO trash (path, home) VALUES (?, ?)", rubbish)
             _copy(memory, self._unsaved)
             commit()
             self._swap(memory)
@@ -628,19 +651,49 @@ class BottleStore:
         """已经存在 home 的附件。"""
         return {row["path"] for row in self._all("SELECT path FROM attachments WHERE home = ?", (home,))}
 
+    def homes(self) -> set[str]:
+        """有附件的存储桶。"""
+        return {row["home"] for row in self._all("SELECT DISTINCT home FROM attachments WHERE home != ''")}
+
+    def abandon(self, home: str, found: Mapping[str, str]) -> None:
+        """放弃还在这个桶里的附件，算作已经清理，还没人捡的空瓶子直接删掉；found 是在别处找到的：路径和存在哪。"""
+        with self._write() as db:
+            rows = db.execute("SELECT id, bottle_id, path FROM attachments WHERE home = ?", (home,)).fetchall()
+            for row in rows:
+                if row["path"] in found:
+                    db.execute("UPDATE attachments SET home = ? WHERE id = ?", (found[row["path"]], row["id"]))
+                else:
+                    db.execute("DELETE FROM attachments WHERE id = ?", (row["id"],))
+                    db.execute("UPDATE bottles SET cleaned = cleaned + 1 WHERE id = ?", (row["bottle_id"],))
+            db.executemany(  # 只剩空瓶子就不用再给人捡了
+                "DELETE FROM bottles WHERE id = ? AND picked_at IS NULL AND content = ''"
+                " AND id NOT IN (SELECT bottle_id FROM attachments)",
+                {(row["bottle_id"],) for row in rows},
+            )
+
+    def find(self, path: str) -> Attachment | None:
+        rows = self._all("SELECT * FROM attachments WHERE path = ?", (path,))
+        return _attachment(rows[0]) if rows else None
+
     def home_of(self, path: str) -> str | None:
         """附件现在存在哪，瓶子已经删掉时返回 None。"""
         rows = self._all("SELECT home FROM attachments WHERE path = ?", (path,))
         return rows[0]["home"] if rows else None
 
-    def expect(self, path: str, home: str) -> None:
+    def expect(self, home: str, *paths: str) -> None:
         """上传前先列入待删除：桶已经收到、结果却没传回来时，瓶子删掉后也能清理干净。"""
-        with self._write() as db:
-            db.execute("INSERT OR IGNORE INTO trash (path, home) VALUES (?, ?)", (path, home))
+        with self._lock:
+            listed = {row["path"] for row in self._all("SELECT path FROM trash WHERE home = ?", (home,))}
+            if added := [(path, home) for path in paths if path not in listed]:
+                with self._write() as db:
+                    db.executemany("INSERT INTO trash (path, home) VALUES (?, ?)", added)
 
     def arrive(self, path: str, home: str) -> bool:
-        """附件已经搬到 home，原来桶里的列入待删除；期间瓶子被删了返回 False，新传的留在待删除里。"""
-        with self._write() as db:
+        """附件已经搬到 home，原来桶里的列入待删除；期间瓶子被删了返回 False，新传的留在待删除里。
+
+        没有马上暂存，删掉本地的文件之前要先调用 keep。
+        """
+        with self._write(keep=False) as db:
             row = db.execute("SELECT home FROM attachments WHERE path = ?", (path,)).fetchone()
             if row is None:
                 return False
@@ -661,7 +714,7 @@ class BottleStore:
 
     def forget(self, home: str, path: str | None = None) -> None:
         """待删除的已经删掉；不给 path 时是这个桶里的全部。"""
-        with self._write() as db:
+        with self._write(keep=False) as db:
             db.execute("DELETE FROM trash WHERE home = ? AND path = COALESCE(?, path)", (home, path))
 
     def uses(self, home: str) -> bool:
@@ -882,6 +935,9 @@ def _read(path: Path) -> tuple[sqlite3.Connection, bool]:
         file.close()
     file = _open(path)
     try:
+        for (name,) in file.execute("SELECT path FROM attachments"):
+            if not re.fullmatch(r"[\w-][\w.-]*", name):  # 能写存储桶的人不能借此读写附件目录以外的文件
+                raise sqlite3.DatabaseError("附件的文件名不对")
         return _memory(file), version != len(MIGRATIONS)
     finally:
         file.close()

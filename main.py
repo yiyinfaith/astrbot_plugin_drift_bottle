@@ -24,7 +24,7 @@ from astrbot.core.star.filter.permission import PermissionTypeFilter
 from astrbot.core.star.star_handler import star_handlers_registry
 
 from .core import texts
-from .core.bucket import BucketSettings
+from .core.bucket import BucketError, BucketSettings
 from .core.courier import Courier, CourierError
 from .core.delivery import deliver
 from .core.longtext import fold
@@ -109,7 +109,9 @@ class DriftBottlePlugin(Star):
             ("dismiss", "POST"),
             ("ban", "POST"),
             ("leave", "POST"),
+            ("clear_local", "POST"),
             ("bring_home", "POST"),
+            ("send_out", "POST"),
         ):
             context.register_web_api(
                 f"/{PLUGIN_NAME}/{path}", self._web_handler(path, method), [method], f"漂流瓶 {path}"
@@ -124,6 +126,7 @@ class DriftBottlePlugin(Star):
         cleaned = float("-inf")
         while True:
             self.vault.changed.clear()
+            self.vault.urgent.clear()
             try:
                 await self.vault.sync()
                 if time.monotonic() - cleaned >= MAINTAIN_INTERVAL and not await self.vault.busy():
@@ -134,7 +137,8 @@ class DriftBottlePlugin(Star):
             try:
                 async with asyncio.timeout(self.vault.nap()):
                     await self.vault.changed.wait()
-                await asyncio.sleep(GATHER_SECONDS)
+                async with asyncio.timeout(GATHER_SECONDS):
+                    await self.vault.urgent.wait()
             except TimeoutError:
                 pass
 
@@ -160,8 +164,10 @@ class DriftBottlePlugin(Star):
                 task.cancel()
             if self._running:
                 await asyncio.wait(self._running, timeout=STOP_TIMEOUT)
-        await self.vault.close()
-        await asyncio.to_thread(self.store.close)
+        try:
+            await self.vault.close()
+        finally:
+            await settle(self.store.close)
 
     # ---------- 指令 ----------
 
@@ -610,11 +616,16 @@ class DriftBottlePlugin(Star):
 
     # ---------- 面板接口 ----------
 
-    def _bring_home(self) -> dict[str, Any]:
-        """把数据搬回本地，同时关掉配置里的开关，免得重启后又搬回去。"""
-        self.config.setdefault("bucket", {})["enabled"] = False
-        self.config.save_config()
-        self.vault.bring_home()
+    def _relocate(self, *, remote: bool) -> dict[str, Any]:
+        """搬到存储桶或搬回本地，配置里的开关跟着改，免得重启后又搬回去。"""
+        try:
+            self.vault.send_out() if remote else self.vault.bring_home()
+        except BucketError as exc:
+            raise WebError(str(exc)) from exc
+        bucket = self.config.setdefault("bucket", {})
+        if bool(bucket.get("enabled")) != remote:
+            bucket["enabled"] = remote
+            self.config.save_config()
         return {}
 
     def _web_handler(self, path: str, method: str):
@@ -635,8 +646,8 @@ class DriftBottlePlugin(Star):
                     return json_response(await getattr(self.web, path)(request.query))
                 body = await request.json(default={})
                 body = body if isinstance(body, dict) else {}
-                if path == "bring_home":
-                    return json_response(self._bring_home())
+                if path in ("bring_home", "send_out"):
+                    return json_response(self._relocate(remote=path == "send_out"))
                 if path == "save":
                     return json_response(await self.web.save(body, request.username or "admin"))
                 return json_response(await getattr(self.web, path)(body))

@@ -775,6 +775,10 @@ h3 {
   border-top: 1px solid var(--border);
 }
 
+.storage-row .attachment-actions {
+  flex-wrap: wrap;
+}
+
 .storage-row .attachment-info {
   flex: 1 1 240px;
   overflow-wrap: anywhere;

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import hmac
 import ipaddress
 import re
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -21,6 +23,7 @@ from yarl import URL
 from .store import settle
 
 TIMEOUT = aiohttp.ClientTimeout(total=1800, sock_connect=20, sock_read=120)
+TIDY_SECONDS = 5  # 停用时也要等试探用的小文件删完，不能等太久
 EMPTY = hashlib.sha256(b"").hexdigest()
 # 从接口地址里认出地域；认不出时用 us-east-1，多数自建服务都接受
 REGIONS = (
@@ -41,13 +44,15 @@ AZURE = (".blob.core.windows.net", ".blob.core.chinacloudapi.cn", ".blob.core.us
 HINTS = {
     "SignatureDoesNotMatch": "签名不对，请检查 Secret Key 和地域",
     "InvalidAccessKeyId": "Access Key 不存在",
-    "AccessDenied": "没有权限，请检查密钥能不能读写这个桶",
+    "AccessDenied": "没有权限，请检查密钥能不能读、写、删除和列出桶里的文件",
     "NoSuchBucket": "找不到这个桶，请检查桶名和接口地址",
     "AuthenticationFailed": "账户名或密钥不对",
     "AuthorizationFailure": "没有权限，请检查密钥和存储账户的网络限制",
     "ContainerNotFound": "找不到这个容器，请检查桶名",
 }
+DONE = (200, 201, 202, 204)
 MISSING_BUCKET = ("NoSuchBucket", "ContainerNotFound")
+MISSING_CODE = re.compile(r"NoSuch|NotFound")  # 没有这个文件时的错误代码，各家写法不同
 
 
 class BucketError(Exception):
@@ -100,6 +105,7 @@ class Bucket:
     def __init__(self, settings: BucketSettings) -> None:
         self._settings = settings
         self._session: aiohttp.ClientSession | None = None
+        self._probing = asyncio.Lock()
         parts = urlsplit(settings.endpoint)
         host = parts.hostname or ""
         self._region = settings.region or _region(host)
@@ -117,7 +123,7 @@ class Bucket:
             await self._session.close()
 
     async def put(self, name: str, path: Path, mime: str = "application/octet-stream") -> None:
-        digest = await settle(_digest, path)
+        digest = await settle(digest_of, path)
         with path.open("rb") as content:
             headers = {"Content-Type": mime, "Content-Length": str(path.stat().st_size)}
             async with self._request("PUT", name, digest, headers, content) as response:
@@ -126,7 +132,7 @@ class Bucket:
     async def get(self, name: str, target: Path) -> bool:
         """下载到 target，桶里没有这个文件时返回 False。"""
         async with self._request("GET", name) as response:
-            if response.status == 404 and await _code(response) not in MISSING_BUCKET:
+            if await self._missing(response, name):
                 return False
             await _check(response)
             with target.open("wb") as output:
@@ -134,13 +140,17 @@ class Bucket:
                     await asyncio.to_thread(output.write, chunk)
         return True
 
-    async def size(self, name: str) -> int | None:
-        """桶里这个文件的大小，没有这个文件时返回 None。"""
+    async def has(self, name: str, size: int) -> bool | None:
+        """桶里有没有这个文件，大小也要对得上；看不出来时返回 None。"""
         async with self._request("HEAD", name) as response:
-            if response.status == 404:
-                return None
+            if response.status != 404:
+                await _check(response)
+                return None if response.content_length is None else response.content_length == size
+        async with self._request("GET", name) as response:  # HEAD 没有错误代码，确认一下不是反向代理回的 404
+            if await self._missing(response, name):
+                return False
             await _check(response)
-            return response.content_length or 0
+        return None
 
     async def matches(self, name: str, path: Path) -> bool | None:
         """桶里的文件和本地的是不是一样；只看服务器给的校验值，看不出来时返回 None。"""
@@ -148,11 +158,11 @@ class Bucket:
             if response.status == 404:
                 return False
             await _check(response)
-            if (response.content_length or 0) != path.stat().st_size:
+            if response.content_length not in (None, path.stat().st_size):  # 有的服务不给大小
                 return False
             tag = response.headers.get("ETag", "").strip('"').lower()
             stated = response.headers.get("Content-MD5", "")
-        digest = await settle(_digest, path, "md5")
+        digest = await settle(digest_of, path, "md5")
         # 开了加密或分段的 ETag 不是 MD5，对不上不代表文件不一样
         if tag == digest or stated == base64.b64encode(bytes.fromhex(digest)).decode():
             return True
@@ -168,12 +178,43 @@ class Bucket:
             await _check(response)
             async for chunk in response.content.iter_chunked(1 << 20):
                 await asyncio.to_thread(content.update, chunk)
-        return content.hexdigest() == await settle(_digest, path)
+        return content.hexdigest() == await settle(digest_of, path)
 
     async def delete(self, name: str) -> None:
         async with self._request("DELETE", name) as response:
-            if response.status != 404 or await _code(response) in MISSING_BUCKET:
+            if not await self._missing(response, name):
                 await _check(response)
+
+    async def _missing(self, response: aiohttp.ClientResponse, name: str) -> bool:
+        """桶还在，只是没有这个文件。"""
+        if response.status != 404:
+            return False
+        code = await _code(response)
+        if code in MISSING_BUCKET:
+            return False
+        if MISSING_CODE.search(code):
+            return True
+        # 没有错误代码或不认识，可能是反向代理临时返回的，也可能服务商就是这样；自己传的能读回来、它还是 404，才算没有
+        async with self._probing:
+            if not await self._works():
+                return False
+        async with self._request("GET", name) as again:
+            return again.status == 404
+
+    async def _works(self) -> bool:
+        """放一个小文件，看能不能读回来。名字固定，万一没删掉，下次会接着删。"""
+        probe, body = "probe-404", uuid.uuid4().hex.encode()
+        headers = {"Content-Type": "text/plain", "Content-Length": str(len(body))}
+        try:
+            async with self._request("PUT", probe, hashlib.sha256(body).hexdigest(), headers, body) as answer:
+                if answer.status not in DONE:
+                    return False
+            async with self._request("GET", probe) as answer:
+                return answer.status == 200 and await answer.read() == body
+        finally:
+            with contextlib.suppress(aiohttp.ClientError, TimeoutError):
+                async with asyncio.timeout(TIDY_SECONDS), self._request("DELETE", probe):
+                    pass
 
     def _request(self, method: str, name: str, digest: str = EMPTY, headers: Mapping[str, str] = {}, data=None):
         if self._session is None or self._session.closed:
@@ -282,7 +323,7 @@ def _needs_path(settings: BucketSettings, host: str, parts: SplitResult) -> bool
         return "." not in host or parts.port not in (None, 80, 443)
 
 
-def _digest(path: Path, kind: str = "sha256") -> str:
+def digest_of(path: Path, kind: str = "sha256") -> str:
     with path.open("rb") as file:
         return hashlib.file_digest(file, lambda: hashlib.new(kind, usedforsecurity=False)).hexdigest()
 
@@ -294,7 +335,7 @@ async def _code(response: aiohttp.ClientResponse, tag: str = "Code") -> str:
 
 
 async def _check(response: aiohttp.ClientResponse) -> None:
-    if response.status in (200, 201, 202, 204):
+    if response.status in DONE:
         return
     region = response.headers.get("x-amz-bucket-region") or await _code(response, "Region")
     if region and response.status in (301, 307, 400):
@@ -302,4 +343,6 @@ async def _check(response: aiohttp.ClientResponse) -> None:
     if 300 <= response.status < 400:
         raise BucketError("接口地址或地域不对，服务器要求换一个地址")
     code = await _code(response)
+    if response.status == 403 and not code:  # HEAD 没有内容；密钥不能列出文件时，没有的文件 AWS 也回 403
+        code = "AccessDenied"
     raise BucketError(HINTS.get(code) or f"服务器返回 {response.status} {code}".strip())

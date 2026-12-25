@@ -119,15 +119,17 @@ function renderSummary({ summary, isolated, storage }) {
 const NOT_CONFIGURED = "还没有配置存储桶，请先在插件配置的「第三方存储桶」里填写并启用";
 let storageTimer;
 
-/** 三个按钮一直显示，现在用不了的点了会说明原因。 */
+/** 这些按钮一直显示，现在用不了的点了会说明原因。 */
 function renderStorage(storage) {
-  const { home, target, switching, moving, old, error } = storage;
+  const { home, target, switching, moving, syncing, synced, old, error } = storage;
   clearTimeout(storageTimer);
-  if (switching || moving || old.some((item) => item.purging)) storageTimer = setTimeout(refreshStorage, error ? 15000 : 3000);
+  if (switching || moving || (home && (syncing || !synced)) || old.some((item) => item.purging || item.left)) storageTimer = setTimeout(refreshStorage, error ? 15000 : 3000);
   const place = (name) => (name ? `存储桶 ${name}` : "本地");
   let progress = "";
   if (switching) progress = `，正在搬到${place(target)}`;
   else if (moving) progress = `，正在搬附件，已完成 ${moving.done} / ${moving.total}`;
+  else if (home && syncing) progress = "，正在同步";
+  else if (home) progress = synced ? "，数据已全部同步" : "，有改动等待同步";
   const line = (title, note, ...actions) => el("div", { class: "storage-row" },
     el("div", { class: "attachment-info" }, el("strong", {}, title), el("small", {}, note)),
     el("div", { class: "attachment-actions" }, ...actions));
@@ -137,7 +139,9 @@ function renderStorage(storage) {
     if (item.purging) return `${item.name}，正在删除里面的漂流瓶文件`;
     return `${item.name}，${item.left ? `还有 ${item.left} 个附件没搬完，先别停用` : "已经全部搬走，不再使用"}`;
   };
-  const rows = [line("漂流瓶数据存储位置", place(home) + progress, action("搬回本地", () => askBringHome(storage)))];
+  const rows = [line("漂流瓶数据存储位置", place(home) + progress,
+    action("搬到存储桶", () => askSendOut(storage)), action("搬回本地", () => askBringHome(storage)),
+    action("删除本地数据", () => askClearLocal(storage), "danger-action"))];
   for (const item of old.length ? old : [null]) {
     rows.push(line("旧存储桶", note(item),
       action("保留旧桶文件", () => askLeave(storage, item, false)),
@@ -156,7 +160,35 @@ async function refreshStorage() {
   }
 }
 
-function askBringHome({ configured, home, target }) {
+/** 搬到存储桶；已经在桶里或正在搬时，马上同步一次。 */
+async function askSendOut({ configured, target }) {
+  if (!configured) return notify(NOT_CONFIGURED);
+  if (!target) {
+    return ask({
+      title: "把漂流瓶搬到存储桶？", ok: "搬到存储桶",
+      text: "文字、状态和附件都会搬到存储桶，核对无误后删掉本地的，同时打开配置里的存储桶开关。搬的时候照样能扔能捡",
+      run: async () => {
+        await bridge.apiPost("send_out", {});
+        return "开始搬到存储桶";
+      },
+    });
+  }
+  await startStorage("send_out", "开始同步");
+}
+
+/** 不用确认，马上开始。 */
+async function startStorage(path, message) {
+  try {
+    await bridge.apiPost(path, {});
+    notify(message, "success");
+  } catch (error) {
+    notify(error.message || "操作失败", "error");
+  }
+  await refreshStorage();
+}
+
+async function askBringHome({ configured, home, target, old }) {
+  if (!home && !target && old.some((item) => item.left)) return startStorage("bring_home", "继续把旧存储桶里的附件搬回本地");
   if (!home && !target) return notify(configured ? "数据已经存储在本地，不用搬" : NOT_CONFIGURED);
   if (!target) return notify("正在搬回本地，请稍等");
   ask({
@@ -169,11 +201,42 @@ function askBringHome({ configured, home, target }) {
   });
 }
 
+/** 数据只在本地时等于清空全部漂流瓶；已经在桶里时只清理临时文件。 */
+function askClearLocal({ home, target, synced }) {
+  const { total, banned } = latest.summary;
+  if (!home && !total && !banned) return notify("本地没有漂流瓶数据");
+  if (home && !target) return notify("正在搬回本地，不能删除本地数据");
+  if (home && !synced) return notify("还有改动没同步到存储桶，请先点「搬到存储桶」");
+  ask({
+    title: home ? "删除本地的临时文件？" : `清空全部 ${total} 个漂流瓶？`, ok: home ? "删除" : "全部删除", danger: true,
+    text: home
+      ? "清掉捡漂流瓶时临时下载到本地的附件，存储桶里的数据不受影响"
+      : "漂流瓶现在只存在本地，删除后所有内容、附件、回应和黑名单都没有了，不能恢复",
+    run: async () => {
+      const { count } = await bridge.apiPost("clear_local", { everything: !home });
+      if (home) return "本地的临时文件已删除";
+      checked.clear();
+      closeDetail();
+      return `已删除本地的 ${count} 个漂流瓶`;
+    },
+  });
+}
+
 function askLeave({ configured, home }, item, remove) {
   if (!item) return notify(configured || home ? "没有旧存储桶，更换存储桶或搬回本地后才需要处理" : NOT_CONFIGURED);
-  if (item.purging) return notify("正在删除旧桶文件，请稍等");
-  if (item.left) return notify(`旧存储桶里还有 ${item.left} 个附件没搬完，搬完后再处理`);
-  const { key, name } = item;
+  if (item.purging && remove) return notify("正在删除旧桶文件，请稍等");
+  if (item.left && remove) return notify(`旧存储桶里还有 ${item.left} 个附件没搬完，搬完后再处理`);
+  const { key, name, left } = item;
+  if (left) {
+    return ask({
+      title: `放弃没搬完的 ${left} 个附件？`, ok: "放弃附件", danger: true,
+      text: `只有 ${name} 已经连不上、不会再恢复时才需要这样做，正常情况会自动搬完。放弃后，这些附件不能再查看，漂流瓶的文字还在，只装了附件又没人拾取的会一起删掉，插件也会忘掉旧桶的密钥`,
+      run: async () => {
+        await bridge.apiPost("leave", { key, delete: false, abandon: true });
+        return "已放弃没搬完的附件";
+      },
+    });
+  }
   ask({
     title: remove ? "删除旧桶里的漂流瓶文件？" : "保留旧桶里的文件？", ok: remove ? "删除" : "保留", danger: remove,
     text: remove
@@ -311,7 +374,7 @@ function renderDetail(bottle, run) {
       action("删除", () => askDelete([bottle.id]), "danger-action")),
     bottle.reports.length ? reportBox(bottle) : null,
     bottle.content ? el("div", { class: "detail-content" }, bottle.content) : null,
-    bottle.cleaned ? el("p", { class: "muted" }, `有 ${bottle.cleaned} 个附件保存到期，已经自动清理`) : null,
+    bottle.cleaned ? el("p", { class: "muted" }, `有 ${bottle.cleaned} 个附件已经清理`) : null,
   ];
   if (bottle.attachments.length) {
     nodes.push(el("div", { class: "attachments" }, ...bottle.attachments.map((item) => attachment(item, run))));
