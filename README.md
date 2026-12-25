@@ -2,7 +2,7 @@
 
 <img src="https://raw.githubusercontent.com/yiyinfaith/astrbot_plugin_drift_bottle/main/logo.png" width="96" alt="拾海漂流瓶">
 
-写点什么扔进海里，让别的群友随机捡到。瓶子里可以装文字、图片，也可以装视频、压缩包等任意文件。数据默认都存在本地，也可以存到自己的存储桶。
+跨群漂流瓶插件，支持投递和拾取文字、图片及各类文件，提供回应、定时投递、排行榜和举报功能，可选群隔离与第三方存储桶，附管理页面
 
 ![管理页面](https://raw.githubusercontent.com/yiyinfaith/astrbot_plugin_drift_bottle/main/assets/preview.jpg)
 
