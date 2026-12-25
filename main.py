@@ -43,6 +43,7 @@ STOP_TIMEOUT = 5
 FULL = "漂流瓶的存储空间满了，请联系管理员清理，或者只扔文字"
 # 以前版本的默认帮助内容，没改过的自动换成新的
 OLD_HELP = {
+    "ab3b8a7fbaefe588b28734d1041f1058eea0baf86ca670bf76a296eca0766c5c",
     "0c28395724466da4b7ff891b478bfc8fc300b85127428c2861c172c9e03907a5",
     "687b800d078a6b3db5bc193d240b2af1feed7a75ffbba30e34d7d77e3cfbaf98",
 }
@@ -617,7 +618,7 @@ class DriftBottlePlugin(Star):
     # ---------- 面板接口 ----------
 
     def _relocate(self, *, remote: bool) -> dict[str, Any]:
-        """搬到存储桶或搬回本地，配置里的开关跟着改，免得重启后又搬回去。"""
+        """移到存储桶或移回本地，配置里的开关跟着改，免得重启后又移回去。"""
         try:
             self.vault.send_out() if remote else self.vault.bring_home()
         except BucketError as exc:

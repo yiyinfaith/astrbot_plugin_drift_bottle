@@ -240,7 +240,7 @@ class BottleStore:
             self._db = _open(path)
             self._discard_unsaved()
         else:
-            self._remove_file()  # 搬到存储桶后没来得及删的
+            self._remove_file()  # 移到存储桶后没来得及删的
             self._db = _open(":memory:")  # 等 load
 
     def close(self) -> None:
@@ -249,7 +249,7 @@ class BottleStore:
 
     @contextmanager
     def _write(self, *, keep: bool = True) -> Iterator[sqlite3.Connection]:
-        """keep=False 时先不暂存到 unsaved，只用于丢了也能重新做的记录，搬大量附件时才不会反复写整个数据库。"""
+        """keep=False 时先不暂存到 unsaved，只用于丢了也能重新做的记录，移动大量附件时才不会反复写整个数据库。"""
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
@@ -287,7 +287,7 @@ class BottleStore:
         return self._unsaved if self._unsaved.is_file() else None
 
     def identity(self) -> tuple[str, int]:
-        """(这份数据的编号, 搬过几次家)。编号搬到哪都不变，用来分清桶里的是不是同一份、哪份更新。"""
+        """(这份数据的编号, 移过几次家)。编号移到哪都不变，用来分清桶里的是不是同一份、哪份更新。"""
         return tuple(self._all("SELECT id, moves FROM library")[0])
 
     def identify(self, path: Path) -> tuple[str, int, str]:
@@ -353,7 +353,7 @@ class BottleStore:
             self.saved(version)
 
     def to_local(self, commit: Callable[[], None]) -> None:
-        """把数据搬回本地的数据库文件。"""
+        """把数据移回本地的数据库文件。"""
         with self._lock:
             part = self._path.with_suffix(".part")
             part.unlink(missing_ok=True)
@@ -644,7 +644,7 @@ class BottleStore:
     # ---------- 附件存在哪 ----------
 
     def elsewhere(self, home: str) -> list[Attachment]:
-        """还没搬到 home 的附件。"""
+        """还没移到 home 的附件。"""
         return [_attachment(row) for row in self._all("SELECT * FROM attachments WHERE home != ? ORDER BY id", (home,))]
 
     def stored(self, home: str) -> set[str]:
@@ -689,7 +689,7 @@ class BottleStore:
                     db.executemany("INSERT INTO trash (path, home) VALUES (?, ?)", added)
 
     def arrive(self, path: str, home: str) -> bool:
-        """附件已经搬到 home，原来桶里的列入待删除；期间瓶子被删了返回 False，新传的留在待删除里。
+        """附件已经移到 home，原来桶里的列入待删除；期间瓶子被删了返回 False，新传的留在待删除里。
 
         没有马上暂存，删掉本地的文件之前要先调用 keep。
         """
@@ -704,7 +704,7 @@ class BottleStore:
         return True
 
     def trash(self, home: str, *, filling: bool) -> list[str]:
-        """这个桶里不再需要的附件；filling 表示正在往里搬，不含还要接着上传的。"""
+        """这个桶里不再需要的附件；filling 表示正在往里移动，不含还要接着上传的。"""
         kept = "" if filling else " AND a.home = trash.home"
         rows = self._all(
             f"SELECT path FROM trash WHERE home = ? AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.path = trash.path{kept})",

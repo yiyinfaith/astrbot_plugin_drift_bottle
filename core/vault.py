@@ -1,7 +1,7 @@
 """漂流瓶的数据放在哪里。
 
-默认全部在本地。打开存储桶后，瓶子的文字、状态和附件都搬进桶里，核对无误后删掉本地的；
-换桶或关掉存储桶时，再从原来的地方搬过去。搬的过程可以随时中断，下次接着搬。
+默认全部在本地。打开存储桶后，瓶子的文字、状态和附件都移进桶里，核对无误后删掉本地的；
+换桶或关掉存储桶时，再从原来的地方移过去。移动的过程可以随时中断，下次接着移。
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from .store import UNNAMED, Attachment, BottleStore, settle
 DATABASE = "bottles.db"  # 瓶子的文字和状态在桶里的文件名
 KEEP_SECONDS = 600  # 捡瓶子时下载的附件留多久，协议端可能过一会儿才来取
 DIFFERENT = "桶里的文件和上传的不一样，请检查接口地址"  # 例如填成了控制台网址，对什么请求都返回网页
-SETTLE_SECONDS = 3  # 搬附件时，隔多久暂存一次进度并删掉已经搬走的本地文件
+SETTLE_SECONDS = 3  # 移动附件时，隔多久暂存一次进度并删掉已经移走的本地文件
 FORGOTTEN = "附件在以前的存储桶里，但那个桶的连接信息已经没有了"
 MAX_FAILURES = 2  # 连续失败几个就先停下，等下次再试
 RETRY_FIRST = 240
@@ -58,7 +58,7 @@ class Vault:
         # 配置没填完整时先留在原来的地方
         self.target = places.home if self._problem else settings.key if enabled else LOCAL
         self.error = ""
-        self.moving: tuple[int, int] | None = None  # 正在搬附件：(已经搬完的, 一共要搬的)
+        self.moving: tuple[int, int] | None = None  # 正在移动附件：(已经移完的, 一共要移动的)
         self.changed = asyncio.Event()
         self.urgent = asyncio.Event()  # 管理员在页面上操作了，不用等更多改动凑在一起
         self._ready = asyncio.Event()  # 数据读好了，可以扔和捡
@@ -66,7 +66,7 @@ class Vault:
         self._syncing = asyncio.Lock()
         self._used: dict[str, float] = {}  # 本地还不能删的附件：最近一次用到的时间
         self._troubled: dict[str, tuple[int, float, str]] = {}  # 处理失败的：(次数, 什么时候重试, 原因)
-        self._aim = self.target  # 这一次同步要搬到哪
+        self._aim = self.target  # 这一次同步要移到哪
         self._arrived: list[str] = []  # 已经传到桶里、进度还没暂存的附件，本地的先留着
         self._settled_at = 0.0
         self._silent: dict[str, float] = {}  # 连不上的旧桶：什么时候再试
@@ -128,7 +128,7 @@ class Vault:
             return path
         home = await asyncio.to_thread(self._store.home_of, item.path)
         if not home:
-            return path if path.is_file() else None  # 可能刚好搬回本地
+            return path if path.is_file() else None  # 可能刚好移回本地
         if not await self._retrieve(item, home):
             return None
         self._used[item.path] = time.monotonic()
@@ -155,12 +155,12 @@ class Vault:
         return not item.home and self.home == LOCAL and not self.local(item)
 
     def bring_home(self) -> None:
-        """搬回本地。"""
+        """移回本地。"""
         self.target, self._problem = LOCAL, ""
         self._hurry()
 
     def send_out(self) -> None:
-        """搬到配置里的存储桶；已经在桶里时马上同步一次，之前失败的也重试。"""
+        """移到配置里的存储桶；已经在桶里时马上同步一次，之前失败的也重试。"""
         if self._settings is None:
             raise BucketError("还没有配置存储桶，请先在插件配置里填写")
         self.target = self._settings.key
@@ -181,7 +181,7 @@ class Vault:
             async with asyncio.timeout(LOCK_SECONDS):
                 await self._syncing.acquire()
         except TimeoutError as exc:
-            raise BucketError("正在搬数据，请稍后再试") from exc
+            raise BucketError("正在移动数据，请稍后再试") from exc
         try:
             yield
         finally:
@@ -198,9 +198,9 @@ class Vault:
             if everything:
                 count, paths = await settle(self._store.wipe)
             elif self.target == LOCAL:
-                raise BucketError("正在搬回本地，不能删除本地数据")
+                raise BucketError("正在移回本地，不能删除本地数据")
             elif self._store.dirty or await asyncio.to_thread(self._waiting_here):
-                raise BucketError("还有改动没同步到存储桶，请先点「搬到存储桶」")
+                raise BucketError("还有改动没同步到存储桶，请先点「移到存储桶」")
             else:
                 count, paths = 0, await asyncio.to_thread(self._spare)
             for path in paths:
@@ -212,22 +212,22 @@ class Vault:
     async def leave(self, key: str, *, delete: bool, abandon: bool = False) -> None:
         """处理旧桶：删掉里面的文件，或留着文件只忘掉连接信息。
 
-        还有附件没搬完时，abandon 表示放弃它们，用于旧桶已经连不上的情况。
+        还有附件没移完时，abandon 表示放弃它们，用于旧桶已经连不上的情况。
         """
         left = [x for x in await asyncio.to_thread(self._store.elsewhere, self.home) if x.home == key]
         if not (left or key in self._places.buckets) or key in (LOCAL, self.home, self.target):
             raise BucketError("找不到这个旧存储桶，请刷新后再试")
         if left and (delete or not abandon):
-            raise BucketError("里面的附件还没搬完，请稍后再试")
+            raise BucketError("里面的附件还没移完，请稍后再试")
         if left:
             async with self._paused():  # 找到的附件不能同时又被后台删掉
                 if await self._reachable(key):
                     self._hurry()
-                    raise BucketError("这个旧存储桶还能连上，会接着搬。有的附件读不出来时，请看页面上的出错原因")
+                    raise BucketError("这个旧存储桶还能连上，会接着移。有的附件读不出来时，请看页面上的出错原因")
                 if key in self._buckets and self._fresh(key):
                     raise BucketError("这个旧存储桶刚连不上不久，可能会恢复，请过 10 分钟再试")
                 found = await self._locate(left)
-                if key in (self.home, self.target):  # 查找期间又要搬到这个桶
+                if key in (self.home, self.target):  # 查找期间又要移到这个桶
                     raise BucketError("数据存储的位置刚刚变了，请刷新后再试")
                 if self._settings and self._settings.key in found.values():
                     await settle(self._places.add, self._settings)
@@ -275,7 +275,7 @@ class Vault:
     # ---------- 同步 ----------
 
     async def sync(self) -> None:
-        """把数据搬到该在的地方，上传改动，清理不要的。失败的留到以后再试。"""
+        """把数据移到该在的地方，上传改动，清理不要的。失败的留到以后再试。"""
         async with self._syncing:
             error = await self._sync()
             if error and error != self.error:
@@ -288,7 +288,7 @@ class Vault:
             if error := await self._each(["读取"], self._load):
                 return f"读不出存在 {name} 里的漂流瓶数据：{error}"
             if not self._store.empty():
-                self._ready.set()  # 接着要换桶的话，搬的时候照样能扔能捡
+                self._ready.set()  # 接着要换桶的话，移动的时候照样能扔能捡
         errors = []
         self._aim = self.target
         if self.home != self.target:
@@ -309,7 +309,7 @@ class Vault:
         if self.home:
             filling = {"home": self.home, "filling": True}
             errors.append(await self._each(lambda: self._store.trash(**filling), self._delete))
-        if not unsent:  # 附件搬到哪都记好了，才能删旧桶里和本地的
+        if not unsent:  # 附件移到哪都记好了，才能删旧桶里和本地的
             for key in sorted(self._places.purging):
                 errors.append(await self._each([key], self._purge))
             errors.append(await self._each(self._spare, self._drop))
@@ -361,7 +361,7 @@ class Vault:
     # ---------- 瓶子的文字和状态 ----------
 
     def _settle_in(self) -> None:
-        """数据在本地时马上就能用；本地还是空的又要搬去桶里时，先看看桶里有没有以前的数据。"""
+        """数据在本地时马上就能用；本地还是空的又要移动去桶里时，先看看桶里有没有以前的数据。"""
         if self.home:
             return
         self._loaded = True
@@ -430,7 +430,7 @@ class Vault:
         return error
 
     async def _switch(self, _: str) -> None:
-        """把瓶子的文字和状态搬到 target，附件随后再搬。"""
+        """把瓶子的文字和状态移到 target，附件随后再移动。"""
         key = self.target
         if key == LOCAL:
             await settle(self._store.count_move)
@@ -531,11 +531,11 @@ class Vault:
     # ---------- 附件 ----------
 
     def _waiting_here(self) -> bool:
-        """有没有附件还没搬到 home；文件早就丢了的不算。"""
+        """有没有附件还没移到 home；文件早就丢了的不算。"""
         return any(item.home or self.local(item) for item in self._store.elsewhere(self.home))
 
     async def _check_old(self) -> None:
-        """看看还有附件没搬完的旧桶能不能连上。连不上的过一会儿再试，免得每次同步都等它超时。"""
+        """看看还有附件没移完的旧桶能不能连上。连不上的过一会儿再试，免得每次同步都等它超时。"""
         now = time.monotonic()
         self._silent = {key: at for key, at in self._silent.items() if at > now}
         homes = await asyncio.to_thread(self._store.homes) - {self.home}
@@ -580,7 +580,7 @@ class Vault:
         return [key for key in dict.fromkeys(keys) if key not in (LOCAL, item.home)]
 
     def _unseen(self) -> list[Attachment]:
-        """旧桶连不上、别处也还没找过的附件。旧桶正常的照常搬，搬的时候会核对内容。"""
+        """旧桶连不上、别处也还没找过的附件。旧桶正常的照常移动，移动的时候会核对内容。"""
         items = [x for x in self._store.elsewhere(self.home) if x.home in self._silent and not self.local(x)]
         return [x for x in items if any(self._worth(key, x) for key in self._elsewhere(x))]
 
@@ -606,7 +606,7 @@ class Vault:
                 await settle(self._store.arrive, item.path, key)
                 if item.home not in self._places.buckets:  # 没有连接信息，以后也删不了
                     await settle(self._store.forget, item.home, item.path)
-            if held:  # 在别的桶里时，已经下载到本地，接着由 _move 搬
+            if held:  # 在别的桶里时，已经下载到本地，接着由 _move 移动
                 return
 
     def _waiting(self) -> list[Attachment]:
@@ -618,8 +618,8 @@ class Vault:
         return items
 
     async def _move(self, item: Attachment) -> None:
-        """把一个附件搬到 home；本地有就用本地的，没有才从原来的桶下载。"""
-        if self.target != self._aim:  # 管理员改了主意，剩下的不用搬了
+        """把一个附件移到 home；本地有就用本地的，没有才从原来的桶下载。"""
+        if self.target != self._aim:  # 管理员改了主意，剩下的不用移动了
             return
         home, path = self.home, self._folder.path(item)
         if not self.local(item):
@@ -641,7 +641,7 @@ class Vault:
                     self._arrived.append(item.path)
                     if time.monotonic() - self._settled_at >= SETTLE_SECONDS:
                         await self._keep_progress()
-                else:  # 搬的时候瓶子被删了
+                else:  # 移动的时候瓶子被删了
                     self._folder.remove([item.path])
         elif not await settle(self._store.arrive, item.path, home):
             self._folder.remove([item.path])
@@ -649,7 +649,7 @@ class Vault:
             self.moving = (self.moving[0] + 1, self.moving[1])
 
     async def _keep_progress(self, _: str = "") -> None:
-        """先暂存搬到了哪，再删本地的附件，中途断电也不会找不到文件。"""
+        """先暂存移到了哪，再删本地的附件，中途断电也不会找不到文件。"""
         names, self._arrived = self._arrived, []
         self._settled_at = time.monotonic()
         if names:
@@ -704,7 +704,7 @@ class Vault:
 
     async def _locate(self, items: list[Attachment]) -> dict[str, str]:
         """放弃附件之前再找一遍，返回还有的和存在哪；有桶连不上、确认不了时抛出异常。items 都在同一个旧桶里。"""
-        # 自己也有附件没搬完的旧桶可能同样坏了，互相等的话谁都放弃不了，所以早就连不上的跳过
+        # 自己也有附件没移完的旧桶可能同样坏了，互相等的话谁都放弃不了，所以早就连不上的跳过
         stuck = await asyncio.to_thread(self._store.homes) - {self.home}
         keys = []
         for key in self._elsewhere(items[0]):

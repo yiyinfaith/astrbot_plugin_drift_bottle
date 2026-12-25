@@ -81,7 +81,7 @@ class WebApi:
         }
 
     async def storage(self, query: Mapping[str, Any]) -> dict[str, Any]:
-        """数据存在哪、搬到哪一步了。"""
+        """数据存在哪、移到哪一步了。"""
         return await asyncio.to_thread(self._vault.status)
 
     async def bottle(self, query: Mapping[str, Any]) -> dict[str, Any]:

@@ -1604,19 +1604,19 @@ async def test_bucket_switched_on_later_and_off(make, picture, s3):
     assert s3.requests == [] and data_files(plugin)[0] == "bottles.db" and len(files(plugin)) == 1
     await plugin.terminate()
     plugin = make(bucket=s3.config)
-    await throw(plugin, "搬之前")  # 本地有数据时不用等
+    await throw(plugin, "移动之前")  # 本地有数据时不用等
     await plugin.vault.sync()
-    assert len(s3.attachments()) == 1 and s3.contents() == ["看图", "搬之前"]
+    assert len(s3.attachments()) == 1 and s3.contents() == ["看图", "移动之前"]
     assert files(plugin) == [] and data_files(plugin) == []
     await plugin.terminate()
-    plugin = make(bucket={**s3.config, "enabled": False})  # 关掉开关，全部搬回本地
+    plugin = make(bucket={**s3.config, "enabled": False})  # 关掉开关，全部移回本地
     await plugin.vault.sync()
     assert len(files(plugin)) == 1 and "bottles.db" in data_files(plugin) and plugin.store.local
     status = await storage(plugin)
     assert status["home"] == "" and [(old["name"], old["left"]) for old in status["old"]] == [("box（127.0.0.1）", 0)]
     s3.down = {"box"}
     event, _ = await pick(plugin)
-    assert "看图" in event.sent[0][0].text or "搬之前" in event.sent[0][0].text
+    assert "看图" in event.sent[0][0].text or "移动之前" in event.sent[0][0].text
     s3.down = set()
     assert len(s3.attachments()) == 1  # 桶里的由管理员决定删不删
     await plugin.web.leave({"key": status["old"][0]["key"], "delete": True})
@@ -1625,7 +1625,7 @@ async def test_bucket_switched_on_later_and_off(make, picture, s3):
 
 
 async def test_change_bucket_directly(make, picture, s3):
-    """直接改配置：旧桶里的自动搬到新桶，搬完由管理员删旧桶的文件。"""
+    """直接改配置：旧桶里的自动移到新桶，移完由管理员删旧桶的文件。"""
     plugin = make(bucket=s3.config)
     await plugin.vault.sync()
     for text in ("一", "二", "三"):
@@ -1652,7 +1652,7 @@ async def test_change_bucket_directly(make, picture, s3):
 
 
 async def test_change_bucket_is_resumable(make, picture, s3, monkeypatch):
-    """搬到一半旧桶断了：已经搬的能用，没搬的留着，旧桶不能删，重启后接着搬。"""
+    """移到一半旧桶断了：已经移动的能用，没移动的留着，旧桶不能删，重启后接着移。"""
     plugin = make(bucket=s3.config)
     await plugin.vault.sync()
     for text in ("一", "二", "三"):
@@ -1674,7 +1674,7 @@ async def test_change_bucket_is_resumable(make, picture, s3, monkeypatch):
     await plugin.vault.sync()
     assert len(s3.attachments("new")) == 1 and "没有权限" in plugin.vault.error
     assert (await storage(plugin))["old"][0]["left"] == 2
-    await refused(plugin.web.leave({"key": old, "delete": True}), "还没搬完")
+    await refused(plugin.web.leave({"key": old, "delete": True}), "还没移完")
     await plugin.terminate()
     s3.down = set()
     plugin = make(bucket=other)
@@ -1693,7 +1693,7 @@ async def test_bring_home_then_change_bucket(make, picture, s3):
     [local] = files(plugin)
     assert "bottles.db" in data_files(plugin) and not unsaved(plugin)
     await plugin.terminate()
-    s3.down = {"box"}  # 旧桶已经停用，本地有的就从本地搬
+    s3.down = {"box"}  # 旧桶已经停用，本地有的就从本地移动
     plugin = make(bucket={**s3.config, "bucket": "new"})
     await plugin.vault.sync()
     assert s3.attachments("new") == [f"new/目录/{local}"] and files(plugin) == [] and plugin.vault.error == ""
@@ -1822,7 +1822,7 @@ async def test_bucket_with_other_data_is_not_overwritten(make, s3):
 
 
 async def test_send_out_from_the_page(make, picture, s3, monkeypatch):
-    """页面上点「搬到存储桶」：打开开关开始搬；已经在桶里时马上同步，不等重试时间。"""
+    """页面上点「移到存储桶」：打开开关开始移动；已经在桶里时马上同步，不等重试时间。"""
     monkeypatch.setattr(main, "GATHER_SECONDS", 60)
     plugin = make(bucket={**s3.config, "enabled": False})
     await plugin.initialize()
@@ -1873,11 +1873,11 @@ async def test_clear_local_when_in_bucket(make, picture, s3):
     assert await plugin.web.clear_local({"everything": False}) == {"count": 0}
     assert files(plugin) == [] and s3.contents() == ["看图"] and len(s3.attachments()) == 1
     plugin.vault.bring_home()
-    await refused(plugin.web.clear_local({"everything": False}), "正在搬回本地")
+    await refused(plugin.web.clear_local({"everything": False}), "正在移回本地")
 
 
 async def test_wiped_data_does_not_come_back(make, picture, s3):
-    """搬回本地后清空，再打开存储桶时，桶里没删的旧数据不能又冒出来。"""
+    """移回本地后清空，再打开存储桶时，桶里没删的旧数据不能又冒出来。"""
     plugin = make(bucket=dict(s3.config))
     await plugin.vault.sync()
     await throw_picture(plugin, picture)
@@ -1902,7 +1902,7 @@ async def test_proxy_404_does_not_lose_files(make, picture, s3):
     [old] = (await storage(plugin))["old"]
     assert old["left"] == 1 and "404" in plugin.vault.error
     s3.gone = False
-    plugin._relocate(remote=False)  # 页面上再点一次「搬回本地」就马上重试
+    plugin._relocate(remote=False)  # 页面上再点一次「移回本地」就马上重试
     await plugin.vault.sync()
     assert len(files(plugin)) == 1 and (await storage(plugin))["old"][0]["left"] == 0 and plugin.vault.error == ""
     await plugin.web.leave({"key": old["key"], "delete": True})
@@ -1915,7 +1915,7 @@ async def test_proxy_404_does_not_lose_files(make, picture, s3):
 
 
 async def test_place_not_saved_is_retried(make, s3, monkeypatch):
-    """记录存储位置的文件写不进去时，和没搬一样，下次重试。"""
+    """记录存储位置的文件写不进去时，和没移动一样，下次重试。"""
     plugin = make(bucket={**s3.config, "enabled": False})
     await throw(plugin, "一")
     plugin.vault.send_out()
@@ -1997,7 +1997,7 @@ async def test_change_of_mind_stops_uploading(make, picture, s3, monkeypatch):
 
 
 async def test_moving_many_files_writes_little(make, picture, s3, monkeypatch):
-    """搬大量附件时不能每搬一个就把整个数据库写一遍；断电时没暂存的进度可以重来。"""
+    """移动大量附件时不能每移动一个就把整个数据库写一遍；断电时没暂存的进度可以重来。"""
     plugin = make(bucket={**s3.config, "enabled": False})
     for number in range(9):
         await throw_picture(plugin, picture, str(number))
@@ -2172,8 +2172,8 @@ async def test_give_up_files_in_a_dead_bucket(make, picture, s3, forgotten, tmp_
         del plugin.vault._buckets[old["key"]]
     [old] = (await storage(plugin))["old"]
     assert old["left"] == 3 and ("已丢失" in old["name"]) == forgotten
-    await refused(plugin.web.leave({"key": old["key"], "delete": False}), "还没搬完")
-    await refused(plugin.web.leave({"key": old["key"], "delete": True, "abandon": True}), "还没搬完")
+    await refused(plugin.web.leave({"key": old["key"], "delete": False}), "还没移完")
+    await refused(plugin.web.leave({"key": old["key"], "delete": True, "abandon": True}), "还没移完")
     s3.down = {"new"}
     await refused(plugin.web.leave({"key": old["key"], "delete": False, "abandon": True}), "确认不了")
     s3.down = set()
@@ -2224,7 +2224,7 @@ async def test_stale_copy_is_not_mistaken_for_the_bucket(make, s3, sent):
 
 
 async def test_partial_copy_of_the_bucket(make, picture, s3):
-    """用别的工具把桶复制了一半就换过去：复制过的不用再搬，没复制的等旧桶恢复后接着搬，不会误删。"""
+    """用别的工具把桶复制了一半就换过去：复制过的不用再移动，没复制的等旧桶恢复后接着移，不会误删。"""
     plugin = make(bucket=s3.config)
     await plugin.vault.sync()
     for text in ("一", "二"):
@@ -2323,7 +2323,7 @@ async def test_unreadable_file_does_not_block_others(make, picture, s3, monkeypa
 
 
 async def test_files_restored_before_giving_up(make, picture, s3):
-    """放弃之前再找一遍：后来自己传进新桶的、搬回本地后别的桶里还有的，都不能删。"""
+    """放弃之前再找一遍：后来自己传进新桶的、移回本地后别的桶里还有的，都不能删。"""
     plugin = make(bucket=s3.config)
     await plugin.vault.sync()
     for text in ("一", "二"):
@@ -2383,7 +2383,7 @@ async def test_broken_copy_in_the_new_bucket_is_replaced(make, picture, s3):
 
 
 async def test_giving_up_checks_other_buckets(make, s3):
-    """放弃之前要确认别的桶里没有：不用的坏桶先处理掉；也有附件没搬完的坏桶不互相等；查到一半出错就全部不动。"""
+    """放弃之前要确认别的桶里没有：不用的坏桶先处理掉；也有附件没移完的坏桶不互相等；查到一半出错就全部不动。"""
     plugin = make(bucket=s3.config)
     await plugin.vault.sync()
     item, places = main.Attachment("image", "a.png", "a.png", "image/png", 1), plugin.vault._places
@@ -2402,7 +2402,7 @@ async def test_giving_up_checks_other_buckets(make, s3):
     async with plugin.vault._syncing:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(sys.modules[main.Vault.__module__], "LOCK_SECONDS", 0.01)
-            await refused(give_up(), "正在搬数据")
+            await refused(give_up(), "正在移动数据")
     await refused(give_up(), "先对它点「保留旧桶文件」")
     plugin.store.arrive("0.png", dead[1].key)
     with pytest.MonkeyPatch.context() as patch:  # 另一个旧桶只是刚断线，里面可能有
@@ -2517,7 +2517,7 @@ async def test_new_address_after_old_domain_was_parked(make, picture, s3):
 
 
 async def test_one_missing_file_does_not_mean_a_dead_bucket(make, picture, s3):
-    """密钥不能列出文件、又丢了一个附件时，旧桶里其他的照样搬。"""
+    """密钥不能列出文件、又丢了一个附件时，旧桶里其他的照样移动。"""
     plugin = make(bucket=s3.config)
     await plugin.vault.sync()
     for text in ("一", "二", "三"):
@@ -2604,7 +2604,7 @@ async def test_silent_bucket_is_tried_again_in_time(make, picture, s3):
 
 
 async def test_failed_lookup_does_not_block_a_healthy_bucket(make, picture, s3):
-    """到好的旧桶里找别的桶的附件时出错，不能连它自己的附件也不搬了。"""
+    """到好的旧桶里找别的桶的附件时出错，不能连它自己的附件也不移动了。"""
     first = make(bucket=s3.config)
     await first.vault.sync()
     await throw_picture(first, picture, "一")
@@ -2649,7 +2649,7 @@ async def test_dead_buckets_are_not_waited_for(make, picture, s3):
 
 @pytest.mark.parametrize("sync", [True, False], ids=["同步时找到", "放弃时找到"])
 async def test_files_in_the_configured_bucket(make, picture, s3, sync, monkeypatch):
-    """搬回本地到一半，旧地址坏了，又有别的旧桶也坏了：配置里填的新地址里还有，要找得到，不能放弃掉。"""
+    """移回本地到一半，旧地址坏了，又有别的旧桶也坏了：配置里填的新地址里还有，要找得到，不能放弃掉。"""
     plugin = make(bucket=s3.config)
     await plugin.vault.sync()
     await throw_picture(plugin, picture)
@@ -2732,7 +2732,7 @@ async def test_places_cannot_be_written(make, s3, monkeypatch):
 
 
 async def test_dead_bucket_does_not_slow_down_syncing(make, picture, s3):
-    """旧桶坏了时，不能每次同步都等它超时；它恢复以后不让放弃，接着搬。"""
+    """旧桶坏了时，不能每次同步都等它超时；它恢复以后不让放弃，接着移。"""
     plugin = make(bucket=s3.config)
     await plugin.vault.sync()
     for text in ("一", "二", "三"):
@@ -2835,7 +2835,7 @@ async def test_throw_while_adopting_bucket_data(make, s3, tmp_path, monkeypatch)
 
 
 async def test_restored_snapshot_does_not_replace_newer_bucket(make, s3, tmp_path):
-    """服务器恢复了打开存储桶之前的快照，不能用旧数据盖掉桶里的；自己搬回本地后再打开则没有问题。"""
+    """服务器恢复了打开存储桶之前的快照，不能用旧数据盖掉桶里的；自己移回本地后再打开则没有问题。"""
     plugin = make()
     await throw(plugin, "旧的")
     await plugin.terminate()
@@ -2855,11 +2855,11 @@ async def test_restored_snapshot_does_not_replace_newer_bucket(make, s3, tmp_pat
     assert plugin.store.get(2).content == "新的" and plugin.vault.error == ""
     plugin.vault.bring_home()
     await plugin.vault.sync()
-    await throw(plugin, "搬回来以后")
+    await throw(plugin, "移回来以后")
     await plugin.terminate()
     plugin = make(bucket=dict(s3.config))
     await plugin.vault.sync()
-    assert s3.contents() == ["旧的", "新的", "搬回来以后"] and plugin.vault.error == ""
+    assert s3.contents() == ["旧的", "新的", "移回来以后"] and plugin.vault.error == ""
 
 
 async def test_bucket_upload_while_bottle_is_deleted(make, picture, s3, monkeypatch):
@@ -3033,7 +3033,7 @@ async def test_changes_are_uploaded_in_the_background(make, picture, s3, monkeyp
 
 
 async def test_writes_during_the_move_are_kept(make, s3, monkeypatch):
-    """搬数据的时候还在扔瓶子，一个都不能丢。"""
+    """移动数据的时候还在扔瓶子，一个都不能丢。"""
     plugin = make()
     await throw(plugin, "一")
     await plugin.terminate()
@@ -3077,7 +3077,7 @@ async def test_changed_secret_is_remembered(make, s3):
 
 @pytest.mark.parametrize("enabled", [True, False])
 async def test_upgrade_from_attachments_in_bucket(make, picture, s3, tmp_path, enabled):
-    """最初的版本只把附件存进桶里，升级后跟着开关搬。"""
+    """最初的版本只把附件存进桶里，升级后跟着开关移动。"""
     plugin = make(bucket=s3.config)
     await throw_picture_locally(plugin, picture)
     [local] = files(plugin)

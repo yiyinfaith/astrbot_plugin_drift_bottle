@@ -1,6 +1,6 @@
 """记住漂流瓶的数据现在存在哪、以前用过哪些存储桶。
 
-换桶以后配置里只剩新桶，旧桶的连接信息要自己留着，才能继续读取和搬走里面的附件。
+换桶以后配置里只剩新桶，旧桶的连接信息要自己留着，才能继续读取和移走里面的附件。
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ class Places:
                 new.digests = kept
 
     def move(self, home: str, settings: BucketSettings | None = None, digest: str = "") -> None:
-        """数据已经搬到新的地方。"""
+        """数据已经移到新的地方。"""
         with self._change() as new:
             if digest:
                 new.digests = [digest]
