@@ -18,6 +18,8 @@ from urllib.parse import SplitResult, quote, urlsplit
 import aiohttp
 from yarl import URL
 
+from .store import settle
+
 TIMEOUT = aiohttp.ClientTimeout(total=1800, sock_connect=20, sock_read=120)
 EMPTY = hashlib.sha256(b"").hexdigest()
 # 从接口地址里认出地域；认不出时用 us-east-1，多数自建服务都接受
@@ -71,6 +73,16 @@ class BucketSettings:
         values["prefix"] = f"{prefix}/" if prefix else ""
         return cls(**values)
 
+    @property
+    def key(self) -> str:
+        """用来分清附件在哪个桶的哪个目录；换了密钥仍是同一个。"""
+        return "b" + hashlib.sha256(f"{self.endpoint}\n{self.bucket}\n{self.prefix}".encode()).hexdigest()[:16]
+
+    @property
+    def label(self) -> str:
+        """显示在页面和日志里的名字。"""
+        return f"{self.bucket}（{urlsplit(self.endpoint).hostname}）"
+
     def problem(self) -> str:
         """缺了什么或哪里写错了；没问题时为空。"""
         names = {"endpoint": "接口地址", "bucket": "桶名", "access_key": "Access Key", "secret_key": "Secret Key"}
@@ -105,7 +117,7 @@ class Bucket:
             await self._session.close()
 
     async def put(self, name: str, path: Path, mime: str = "application/octet-stream") -> None:
-        digest = await asyncio.to_thread(_digest, path)
+        digest = await settle(_digest, path)
         with path.open("rb") as content:
             headers = {"Content-Type": mime, "Content-Length": str(path.stat().st_size)}
             async with self._request("PUT", name, digest, headers, content) as response:
@@ -129,6 +141,34 @@ class Bucket:
                 return None
             await _check(response)
             return response.content_length or 0
+
+    async def matches(self, name: str, path: Path) -> bool | None:
+        """桶里的文件和本地的是不是一样；只看服务器给的校验值，看不出来时返回 None。"""
+        async with self._request("HEAD", name) as response:
+            if response.status == 404:
+                return False
+            await _check(response)
+            if (response.content_length or 0) != path.stat().st_size:
+                return False
+            tag = response.headers.get("ETag", "").strip('"').lower()
+            stated = response.headers.get("Content-MD5", "")
+        digest = await settle(_digest, path, "md5")
+        # 开了加密或分段的 ETag 不是 MD5，对不上不代表文件不一样
+        if tag == digest or stated == base64.b64encode(bytes.fromhex(digest)).decode():
+            return True
+        return None
+
+    async def verify(self, name: str, path: Path) -> bool:
+        """核对桶里的文件和本地的完全一样，服务器不给校验值时读回来逐字节算。"""
+        same = await self.matches(name, path)
+        if same is not None:
+            return same
+        content = hashlib.sha256()
+        async with self._request("GET", name) as response:
+            await _check(response)
+            async for chunk in response.content.iter_chunked(1 << 20):
+                await asyncio.to_thread(content.update, chunk)
+        return content.hexdigest() == await settle(_digest, path)
 
     async def delete(self, name: str) -> None:
         async with self._request("DELETE", name) as response:
@@ -242,9 +282,9 @@ def _needs_path(settings: BucketSettings, host: str, parts: SplitResult) -> bool
         return "." not in host or parts.port not in (None, 80, 443)
 
 
-def _digest(path: Path) -> str:
+def _digest(path: Path, kind: str = "sha256") -> str:
     with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
+        return hashlib.file_digest(file, lambda: hashlib.new(kind, usedforsecurity=False)).hexdigest()
 
 
 async def _code(response: aiohttp.ClientResponse, tag: str = "Code") -> str:

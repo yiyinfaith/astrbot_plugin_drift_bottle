@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from astrbot.api import logger
+
 # 每一项把数据库升级一版，新数据库从头依次执行
 MIGRATIONS = (
     """
@@ -101,7 +103,24 @@ BEGIN
     INSERT OR IGNORE INTO trash (path) VALUES (OLD.path);
 END;
 """,
+    # 附件可能分散在本地和几个存储桶里；remote 不再使用，旧版 SQLite 不能删除列，所以留着
+    """
+ALTER TABLE attachments ADD COLUMN home TEXT NOT NULL DEFAULT '';
+UPDATE attachments SET home = 'bucket' WHERE remote = 1;
+DROP TRIGGER trash_remote;
+ALTER TABLE trash RENAME TO old_trash;
+CREATE TABLE trash (path TEXT NOT NULL, home TEXT NOT NULL, PRIMARY KEY (path, home));
+INSERT INTO trash (path, home) SELECT path, 'bucket' FROM old_trash;
+DROP TABLE old_trash;
+CREATE TRIGGER trash_stored AFTER DELETE ON attachments WHEN OLD.home != ''
+BEGIN
+    INSERT OR IGNORE INTO trash (path, home) VALUES (OLD.path, OLD.home);
+END;
+CREATE TABLE library (id TEXT NOT NULL, home TEXT NOT NULL DEFAULT '', moves INTEGER NOT NULL DEFAULT 0);
+INSERT INTO library (id) VALUES (lower(hex(randomblob(16))));
+""",
 )
+UNNAMED = "bucket"  # 最初的版本只有一个桶，附件上没有记是哪个
 
 PANEL = "webui"  # 从管理页面扔的瓶子，sender 的平台
 EVERYWHERE = "*"  # 管理页面扔的瓶子可以不限定群，开了群隔离也都能捡到
@@ -151,7 +170,7 @@ class Attachment:
     mime: str
     size: int
     id: int = 0
-    remote: bool = False  # 已经上传到存储桶
+    home: str = ""  # 存在哪：空为本地，否则是存储桶的 key
 
 
 @dataclass
@@ -200,19 +219,28 @@ async def settle[T](write: Callable[..., T], *args: Any, **kwargs: Any) -> T:
 
 
 class BottleStore:
-    def __init__(self, path: Path) -> None:
+    """数据存在本地时直接读写数据库文件；存在存储桶时在内存里读写，由 Vault 上传。
+
+    存在存储桶时，还没上传的改动会留在 unsaved 里，上传并核对后马上删掉，这样断电或断网都不会丢。
+    """
+
+    def __init__(self, path: Path, *, local: bool = True) -> None:
         self._lock = threading.RLock()
-        self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
-        self._db.row_factory = sqlite3.Row
+        self._path = path
+        self._unsaved = path.with_name("unsaved.db")
         self._last_order = 0
-        self._db.execute("PRAGMA foreign_keys = ON")
-        self._db.execute("PRAGMA journal_mode = WAL")
-        version = self._db.execute("PRAGMA user_version").fetchone()[0]
-        if version > len(MIGRATIONS):
-            self._db.close()
-            raise RuntimeError("漂流瓶数据库来自更新的插件版本，请先更新插件")
-        for number, script in enumerate(MIGRATIONS[version:], version + 1):
-            self._db.executescript(f"BEGIN;{script}PRAGMA user_version = {number};COMMIT;")
+        self.changed: Callable[[], None] = lambda: None  # 存在存储桶时，每次改动后在写入的线程里调用
+        self.version = 0  # 每次改动加一
+        self._saved = 0  # 存储桶里的是哪一版
+        self.local = local
+        if local:
+            if not path.exists() and self._unsaved.exists():  # 存放位置的记录丢了，这里还有没上传的数据
+                self._unsaved.replace(path)
+            self._db = _open(path)
+            self._discard_unsaved()
+        else:
+            self._remove_file()  # 搬到存储桶后没来得及删的
+            self._db = _open(":memory:")  # 等 load
 
     def close(self) -> None:
         with self._lock:
@@ -228,6 +256,133 @@ class BottleStore:
                 self._db.execute("ROLLBACK")
                 raise
             self._db.execute("COMMIT")
+            self.version += 1
+            if self.local:
+                return
+            try:
+                self._keep()
+            except (OSError, sqlite3.Error) as exc:  # 内存里已经改好了，马上就会上传
+                logger.warning(f"[漂流瓶] 暂存没上传的改动失败：{exc}")
+        self.changed()
+
+    # ---------- 数据存在哪 ----------
+
+    @property
+    def dirty(self) -> bool:
+        """有改动还没上传到存储桶。"""
+        return not self.local and self.version != self._saved
+
+    @property
+    def interrupted(self) -> Path | None:
+        """上次退出时没来得及上传的数据，比存储桶里的新。"""
+        return self._unsaved if self._unsaved.is_file() else None
+
+    def identity(self) -> tuple[str, int]:
+        """(这份数据的编号, 搬过几次家)。编号搬到哪都不变，用来分清桶里的是不是同一份、哪份更新。"""
+        return tuple(self._all("SELECT id, moves FROM library")[0])
+
+    def identify(self, path: Path) -> tuple[str, int]:
+        """从存储桶下载的那份数据的编号和搬家次数。"""
+        db, _ = _read(path)
+        try:
+            return tuple(db.execute("SELECT id, moves FROM library").fetchone())
+        finally:
+            db.close()
+
+    def count_move(self) -> None:
+        """搬家之前先加一，留在原来地方的那份就一定比现在的旧。"""
+        with self._write() as db:
+            db.execute("UPDATE library SET moves = moves + 1")
+
+    def empty(self) -> bool:
+        return not self._all("SELECT 1 FROM bottles UNION ALL SELECT 1 FROM bans LIMIT 1")
+
+    def load(self, path: Path) -> None:
+        """读入从存储桶下载的，或上次没来得及上传的数据。"""
+        with self._lock:
+            memory, upgraded = _read(path)
+            self._swap(memory)
+            self.version += 1
+            if not upgraded and path != self._unsaved:
+                self._saved = self.version
+
+    def snapshot(self, path: Path, home: str) -> int:
+        """把数据存成一个文件，用来上传；返回这是哪一版。"""
+        with self._lock:
+            _copy(self._db, path, home)
+            return self.version
+
+    def saved(self, version: int) -> None:
+        """这一版已经上传并核对过。"""
+        with self._lock:
+            self._saved = version
+            if version == self.version:
+                self._discard_unsaved()
+
+    def to_bucket(self, version: int, commit: Callable[[], None]) -> None:
+        """version 这一版已经传到新的桶，改用这个桶；commit 记下新的位置。"""
+        with self._lock:
+            if self.local:
+                memory = _memory(self._db)
+                if version != self.version:
+                    _copy(memory, self._unsaved)
+                commit()
+                self._swap(memory)
+                self.local = False
+                self._remove_file()
+            else:
+                commit()
+            self.saved(version)
+
+    def to_local(self, commit: Callable[[], None]) -> None:
+        """把数据搬回本地的数据库文件。"""
+        with self._lock:
+            part = self._path.with_suffix(".part")
+            part.unlink(missing_ok=True)
+            _copy(self._db, part)
+            self._remove_file()
+            part.replace(self._path)
+            opened = _open(self._path)
+            try:
+                commit()
+            except BaseException:
+                opened.close()
+                raise
+            self._swap(opened)
+            self.local = True
+            self._discard_unsaved()
+
+    def adopt(self, path: Path, home: str, commit: Callable[[], None]) -> None:
+        """本地还是空的，直接接着用桶里已有的数据，例如换了服务器或重装以后。"""
+        with self._lock:
+            memory, _ = _read(path)
+            for table in ("attachments", "trash"):  # 桶的地址可能换了写法
+                memory.execute(
+                    f"UPDATE OR IGNORE {table} SET home = ? WHERE home = (SELECT home FROM library)", (home,)
+                )
+            _copy(memory, self._unsaved)
+            commit()
+            self._swap(memory)
+            self.local = False
+            self.version += 1
+            self._remove_file()
+
+    def _keep(self) -> None:
+        part = self._unsaved.with_suffix(".part")
+        part.unlink(missing_ok=True)
+        _copy(self._db, part)
+        part.replace(self._unsaved)
+
+    def _swap(self, db: sqlite3.Connection) -> None:
+        self._db, old = db, self._db
+        old.close()
+
+    def _remove_file(self) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            _unlink(self._path.with_name(self._path.name + suffix))
+
+    def _discard_unsaved(self) -> None:
+        _unlink(self._unsaved)
 
     def _order(self) -> int:
         """越来越大的序号，用来分清同一秒内捡瓶子和收到回应的先后；在 _write 里调用。"""
@@ -463,49 +618,61 @@ class BottleStore:
     def banned(self, user: User) -> bool:
         return bool(self._all("SELECT 1 FROM bans WHERE platform = ? AND user_id = ?", (user.platform, user.id)))
 
-    # ---------- 存储桶 ----------
+    # ---------- 附件存在哪 ----------
 
-    def local_attachments(self) -> list[Attachment]:
-        """还没上传到存储桶的附件。"""
-        return [_attachment(row) for row in self._all("SELECT * FROM attachments WHERE remote = 0 ORDER BY id")]
+    def elsewhere(self, home: str) -> list[Attachment]:
+        """还没搬到 home 的附件。"""
+        return [_attachment(row) for row in self._all("SELECT * FROM attachments WHERE home != ? ORDER BY id", (home,))]
 
-    def remote_paths(self) -> list[str]:
-        return [row["path"] for row in self._all("SELECT path FROM attachments WHERE remote = 1")]
+    def stored(self, home: str) -> set[str]:
+        """已经存在 home 的附件。"""
+        return {row["path"] for row in self._all("SELECT path FROM attachments WHERE home = ?", (home,))}
 
-    def mark_uploading(self, path: str) -> None:
+    def home_of(self, path: str) -> str | None:
+        """附件现在存在哪，瓶子已经删掉时返回 None。"""
+        rows = self._all("SELECT home FROM attachments WHERE path = ?", (path,))
+        return rows[0]["home"] if rows else None
+
+    def expect(self, path: str, home: str) -> None:
         """上传前先列入待删除：桶已经收到、结果却没传回来时，瓶子删掉后也能清理干净。"""
         with self._write() as db:
-            db.execute("INSERT OR IGNORE INTO trash (path) VALUES (?)", (path,))
+            db.execute("INSERT OR IGNORE INTO trash (path, home) VALUES (?, ?)", (path, home))
 
-    def mark_remote(self, path: str) -> bool:
-        """记下附件已经上传；上传期间瓶子被删了返回 False，桶里的留在待删除里。"""
+    def arrive(self, path: str, home: str) -> bool:
+        """附件已经搬到 home，原来桶里的列入待删除；期间瓶子被删了返回 False，新传的留在待删除里。"""
         with self._write() as db:
-            if not db.execute("UPDATE attachments SET remote = 1 WHERE path = ?", (path,)).rowcount:
+            row = db.execute("SELECT home FROM attachments WHERE path = ?", (path,)).fetchone()
+            if row is None:
                 return False
-            db.execute("DELETE FROM trash WHERE path = ?", (path,))
+            db.execute("UPDATE attachments SET home = ? WHERE path = ?", (home, path))
+            db.execute("DELETE FROM trash WHERE path = ? AND home = ?", (path, home))
+            if row["home"] not in ("", home):
+                db.execute("INSERT OR IGNORE INTO trash (path, home) VALUES (?, ?)", (path, row["home"]))
         return True
 
-    def mark_local(self, path: str) -> None:
-        """桶里的文件不见了，改回本地，等着重新上传。"""
-        with self._write() as db:
-            db.execute("UPDATE attachments SET remote = 0 WHERE path = ?", (path,))
-
-    def has_attachment(self, path: str) -> bool:
-        return bool(self._all("SELECT 1 FROM attachments WHERE path = ?", (path,)))
-
-    def trash(self) -> list[str]:
-        """桶里等着删除的附件，不含还要接着上传的。"""
-        rows = self._all("SELECT path FROM trash WHERE path NOT IN (SELECT path FROM attachments)")
+    def trash(self, home: str, *, filling: bool) -> list[str]:
+        """这个桶里不再需要的附件；filling 表示正在往里搬，不含还要接着上传的。"""
+        kept = "" if filling else " AND a.home = trash.home"
+        rows = self._all(
+            f"SELECT path FROM trash WHERE home = ? AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.path = trash.path{kept})",
+            (home,),
+        )
         return [row["path"] for row in rows]
 
-    def forget(self, path: str) -> None:
+    def forget(self, home: str, path: str | None = None) -> None:
+        """待删除的已经删掉；不给 path 时是这个桶里的全部。"""
         with self._write() as db:
-            db.execute("DELETE FROM trash WHERE path = ?", (path,))
+            db.execute("DELETE FROM trash WHERE home = ? AND path = COALESCE(?, path)", (home, path))
 
-    @property
-    def version(self) -> int:
-        """数据每次改动都会变大，用来判断要不要重新备份。"""
-        return self._db.total_changes
+    def uses(self, home: str) -> bool:
+        sql = "SELECT 1 FROM attachments WHERE home = :home UNION ALL SELECT 1 FROM trash WHERE home = :home LIMIT 1"
+        return bool(self._all(sql, {"home": home}))
+
+    def relabel(self, old: str, new: str) -> None:
+        """同一个桶换了一种写法。"""
+        with self._write() as db:
+            for table in ("attachments", "trash"):
+                db.execute(f"UPDATE OR REPLACE {table} SET home = ? WHERE home = ?", (new, old))
 
     def unknown(self, paths: Sequence[str]) -> list[str]:
         """这些文件里没有附件记录的；数据库是空的时不判断，可能只是数据库丢了。"""
@@ -516,14 +683,6 @@ class BottleStore:
 
     def has_bottles(self) -> bool:
         return bool(self._all("SELECT 1 FROM bottles LIMIT 1"))
-
-    def backup(self, path: Path) -> None:
-        target = sqlite3.connect(path)
-        try:
-            with self._lock:
-                self._db.backup(target)
-        finally:
-            target.close()
 
     # ---------- 次数和冷却 ----------
 
@@ -660,10 +819,7 @@ class BottleStore:
             " FROM bottles",
             (int(time.time()),),
         )[0]
-        files = self._all(
-            "SELECT COUNT(*) AS count, COALESCE(SUM(size), 0) AS size,"
-            " COALESCE(SUM(remote), 0) AS remote FROM attachments"
-        )[0]
+        files = self._all("SELECT COUNT(*) AS count, COALESCE(SUM(size), 0) AS size FROM attachments")[0]
         # MAX(id) 让 SQLite 取最新一条的群名，群改名后显示新名字
         scopes = self._all(
             "SELECT scope, scope_name, COUNT(*) AS count, MAX(id) FROM bottles GROUP BY scope ORDER BY count DESC, scope"
@@ -677,7 +833,6 @@ class BottleStore:
             "banned": row["banned"],
             "average_seconds": None if row["average"] is None else round(row["average"]),
             "files": files["count"],
-            "remote_files": files["remote"],
             "bytes": files["size"],
             "scopes": [{"scope": r["scope"], "name": r["scope_name"], "count": r["count"]} for r in scopes],
         }
@@ -688,6 +843,67 @@ class BottleStore:
     def attachment(self, attachment_id: int) -> Attachment | None:
         rows = self._all("SELECT * FROM attachments WHERE id = ?", (attachment_id,))
         return _attachment(rows[0]) if rows else None
+
+
+def _open(path: Path | str) -> sqlite3.Connection:
+    """打开数据库，需要时升级到现在的版本。"""
+    db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+    try:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version > len(MIGRATIONS):
+            raise RuntimeError("漂流瓶数据库来自更新的插件版本，请先更新插件")
+        db.execute("PRAGMA journal_mode = WAL")
+        for number, script in enumerate(MIGRATIONS[version:], version + 1):
+            db.executescript(f"BEGIN;{script}PRAGMA user_version = {number};COMMIT;")
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def _memory(source: sqlite3.Connection) -> sqlite3.Connection:
+    db = sqlite3.connect(":memory:", check_same_thread=False, isolation_level=None)
+    source.backup(db)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    return db
+
+
+def _read(path: Path) -> tuple[sqlite3.Connection, bool]:
+    """把数据库文件读进内存，返回 (数据库, 是不是从旧版本升级来的)。"""
+    file = sqlite3.connect(path)
+    try:
+        version = file.execute("PRAGMA user_version").fetchone()[0]
+        if not file.execute("SELECT 1 FROM sqlite_master WHERE name = 'bottles'").fetchone():
+            raise sqlite3.DatabaseError("里面不是漂流瓶的数据")
+    finally:
+        file.close()
+    file = _open(path)
+    try:
+        return _memory(file), version != len(MIGRATIONS)
+    finally:
+        file.close()
+
+
+def _copy(db: sqlite3.Connection, path: Path, home: str | None = None) -> None:
+    target = sqlite3.connect(path)
+    try:
+        db.backup(target)
+        if home is not None:
+            target.execute("UPDATE library SET home = ?", (home,))
+            target.commit()
+        target.execute("PRAGMA journal_mode = DELETE")  # 只留一个文件，不带 -wal
+    finally:
+        target.close()
+
+
+def _unlink(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning(f"[漂流瓶] 删除 {path.name} 失败：{exc}")
 
 
 def _marks(values: Sequence[int]) -> str:
@@ -714,7 +930,7 @@ def _attach(db: sqlite3.Connection, bottle_id: int, attachments: Sequence[Attach
 
 
 def _attachment(row: sqlite3.Row) -> Attachment:
-    return Attachment(row["kind"], row["name"], row["path"], row["mime"], row["size"], row["id"], bool(row["remote"]))
+    return Attachment(row["kind"], row["name"], row["path"], row["mime"], row["size"], row["id"], row["home"])
 
 
 def _note(row: sqlite3.Row) -> Note:

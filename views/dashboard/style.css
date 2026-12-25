@@ -757,6 +757,34 @@ h3 {
   padding: 8px 10px;
 }
 
+.storage {
+  margin-top: 20px;
+  padding: 6px 16px;
+}
+
+.storage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 0;
+}
+
+.storage-row + .storage-row {
+  border-top: 1px solid var(--border);
+}
+
+.storage-row .attachment-info strong {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.storage .report-box {
+  margin: 4px 0 10px;
+  overflow-wrap: anywhere;
+}
+
 .attachment-info {
   min-width: 0;
   display: flex;

@@ -76,9 +76,13 @@ class WebApi:
             "pages": pages,
             "summary": await asyncio.to_thread(self._store.summary),
             "isolated": self._isolated,
-            "bucket": {"enabled": self._vault.enabled, "error": self._vault.error},
+            "storage": await self.storage({}),
             "limits": {"text": self._limits.text, "images": self._limits.images, "file_mb": self._limits.file_mb},
         }
+
+    async def storage(self, query: Mapping[str, Any]) -> dict[str, Any]:
+        """数据存在哪、搬到哪一步了。"""
+        return await asyncio.to_thread(self._vault.status)
 
     async def bottle(self, query: Mapping[str, Any]) -> dict[str, Any]:
         bottle = await asyncio.to_thread(self._store.get, _int(query.get("id")))
@@ -118,6 +122,14 @@ class WebApi:
         return item, path
 
     # ---------- 修改 ----------
+
+    async def leave(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """处理已经搬空的旧存储桶。"""
+        try:
+            await self._vault.leave(str(body.get("key") or ""), delete=body.get("delete") is True)
+        except BucketError as exc:
+            raise WebError(str(exc)) from exc
+        return {}
 
     async def delete(self, body: Mapping[str, Any]) -> dict[str, Any]:
         count, paths = await settle(self._store.delete, *_ids(body.get("ids")))
@@ -292,7 +304,7 @@ class WebApi:
             "name": item.name,
             "size": item.size,
             "type": item.mime.partition("/")[0],
-            "missing": not item.remote and not self._folder.path(item).is_file(),
+            "missing": self._vault.lost(item),
             "previewable": _previewable(item),
         }
 

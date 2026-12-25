@@ -8,7 +8,7 @@ import json
 import random
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -24,11 +24,12 @@ from astrbot.core.star.filter.permission import PermissionTypeFilter
 from astrbot.core.star.star_handler import star_handlers_registry
 
 from .core import texts
-from .core.bucket import BucketSettings, connect
+from .core.bucket import BucketSettings
 from .core.courier import Courier, CourierError
 from .core.delivery import deliver
 from .core.longtext import fold
 from .core.media import MB, MediaError, MediaFolder, collect, kind_of, plain_text, words
+from .core.places import Places
 from .core.store import Attachment, Bottle, BottleStore, Place, User, settle
 from .core.timer import TimerError, options
 from .core.vault import Vault
@@ -36,7 +37,7 @@ from .core.web import Limits, WebApi, WebError
 
 PLUGIN_NAME = "astrbot_plugin_drift_bottle"
 MAINTAIN_INTERVAL = 3600
-RETRY_INTERVAL = 300  # 存储桶出错后多久重试
+GATHER_SECONDS = 5  # 有改动后稍等一下，连续的改动一起上传
 REPORT_LENGTH = 200
 STOP_TIMEOUT = 5
 FULL = "漂流瓶的存储空间满了，请联系管理员清理，或者只扔文字"
@@ -49,7 +50,7 @@ MINE_PAGE_SIZE = 5
 
 
 class MissedCommand(filter.CustomFilter):
-    """只在真的是漏掉的指令时才激活。监听全部消息会让每条闲聊都算唤醒，占用 AstrBot 的限流名额和语音转写。"""
+    """只在真的是漏掉的指令时才激活，其他消息直接略过。"""
 
     find: Callable[[AstrMessageEvent], Any] | None = None  # 插件启动后设置
 
@@ -61,6 +62,7 @@ class MissedCommand(filter.CustomFilter):
 class DriftBottlePlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
+        self.config = config
         self.isolated = bool(config.get("group_isolation", False))
         self.max_text = _number(config, "max_text_length", 5000, 1)
         self.max_images = _number(config, "max_images", 9, 0)
@@ -83,9 +85,12 @@ class DriftBottlePlugin(Star):
         self._maintainer: asyncio.Task[None] | None = None
         data_dir = Path(StarTools.get_data_dir(PLUGIN_NAME))
         self.folder = MediaFolder(data_dir / "files")
-        self.store = BottleStore(data_dir / "bottles.db")
+        places = Places(data_dir / "buckets.json")
+        self.store = BottleStore(data_dir / "bottles.db", local=not places.home)
         limits = Limits(self.max_text, self.max_images, self.max_file_mb, self.max_storage_mb)
-        self.vault = _vault(config.get("bucket") or {}, self.store, self.folder)
+        bucket = config.get("bucket") or {}
+        settings, enabled = BucketSettings.read(bucket), bool(bucket.get("enabled"))
+        self.vault = Vault(self.store, self.folder, places, settings, enabled=enabled)
         self.courier = Courier(context, self.store, lambda origin: self._command(origin, "reply_bottle"))
         self.web = WebApi(self.store, self.folder, limits, self.courier, self.vault, isolated=self.isolated)
         for path, method in (
@@ -94,6 +99,7 @@ class DriftBottlePlugin(Star):
             ("preview", "GET"),
             ("file", "GET"),
             ("bans", "GET"),
+            ("storage", "GET"),
             ("upload", "POST"),
             ("discard", "POST"),
             ("save", "POST"),
@@ -102,26 +108,33 @@ class DriftBottlePlugin(Star):
             ("reply", "POST"),
             ("dismiss", "POST"),
             ("ban", "POST"),
+            ("leave", "POST"),
+            ("bring_home", "POST"),
         ):
             context.register_web_api(
                 f"/{PLUGIN_NAME}/{path}", self._web_handler(path, method), [method], f"漂流瓶 {path}"
             )
 
     async def initialize(self) -> None:
+        self.vault.watch()
         self._maintainer = asyncio.create_task(self._maintain())
 
     async def _maintain(self) -> None:
-        """定期清理附件、同步存储桶；有新附件时马上同步"""
+        """定期清理附件、同步存储桶；有改动时马上同步"""
+        cleaned = float("-inf")
         while True:
             self.vault.changed.clear()
             try:
-                await self.clean()
-                await self.vault.sync(self._timezone())
+                await self.vault.sync()
+                if time.monotonic() - cleaned >= MAINTAIN_INTERVAL and not await self.vault.busy():
+                    await self.clean()
+                    cleaned = time.monotonic()
             except Exception:
-                logger.exception("[漂流瓶] 整理附件出错")
+                logger.exception("[漂流瓶] 整理数据出错")
             try:
-                async with asyncio.timeout(RETRY_INTERVAL if self.vault.error else MAINTAIN_INTERVAL):
+                async with asyncio.timeout(self.vault.nap()):
                     await self.vault.changed.wait()
+                await asyncio.sleep(GATHER_SECONDS)
             except TimeoutError:
                 pass
 
@@ -190,6 +203,9 @@ class DriftBottlePlugin(Star):
     @filter.command("我的漂流瓶")
     async def my_bottles(self, event: AstrMessageEvent, target: GreedyStr):
         """[编号|第N页]，查看自己扔出和捡到的漂流瓶；填编号看完整内容"""
+        if refusal := await self.vault.busy():
+            yield event.plain_result(refusal)
+            return
         user = _user(event)
         command = self._command(event.unified_msg_origin, "my_bottles")
         # 开了群隔离后，在群里只列这个群的瓶子；私聊只有本人能看到，全部列出
@@ -235,6 +251,9 @@ class DriftBottlePlugin(Star):
     @filter.command("剩余漂流瓶")
     async def remaining_bottles(self, event: AstrMessageEvent):
         """查看还有多少漂流瓶没被捡走"""
+        if refusal := await self.vault.busy():
+            yield event.plain_result(refusal)
+            return
         total, own, sealed = await asyncio.to_thread(
             self.store.remaining, _user(event), self._sea(await self._place(event))
         )
@@ -248,6 +267,9 @@ class DriftBottlePlugin(Star):
     @filter.command("漂流瓶排行榜", alias={"漂流瓶排行"})
     async def bottle_ranking(self, event: AstrMessageEvent):
         """查看谁扔得最多、谁捡得最多、哪个瓶子漂得最久"""
+        if refusal := await self.vault.busy():
+            yield event.plain_result(refusal)
+            return
         throwers, pickers, longest = await asyncio.to_thread(self.store.ranking, self._sea(await self._place(event)))
         if not throwers and not pickers and not longest:
             yield event.plain_result("还没有人扔过漂流瓶，快来扔第一个吧")
@@ -285,7 +307,7 @@ class DriftBottlePlugin(Star):
         assert task
         self._running.add(task)
         try:
-            return await action(event)
+            return await self.vault.busy() or await action(event)
         finally:
             self._running.discard(task)
 
@@ -588,9 +610,18 @@ class DriftBottlePlugin(Star):
 
     # ---------- 面板接口 ----------
 
+    def _bring_home(self) -> dict[str, Any]:
+        """把数据搬回本地，同时关掉配置里的开关，免得重启后又搬回去。"""
+        self.config.setdefault("bucket", {})["enabled"] = False
+        self.config.save_config()
+        self.vault.bring_home()
+        return {}
+
     def _web_handler(self, path: str, method: str):
         async def handle():
             try:
+                if await self.vault.busy():
+                    raise WebError(self.vault.error or "漂流瓶还在准备，请稍后刷新", 503)
                 if path == "file":
                     item, location = await self.web.file(request.query)
                     # 一律按附件下载，避免浏览器直接打开群友上传的网页
@@ -604,6 +635,8 @@ class DriftBottlePlugin(Star):
                     return json_response(await getattr(self.web, path)(request.query))
                 body = await request.json(default={})
                 body = body if isinstance(body, dict) else {}
+                if path == "bring_home":
+                    return json_response(self._bring_home())
                 if path == "save":
                     return json_response(await self.web.save(body, request.username or "admin"))
                 return json_response(await getattr(self.web, path)(body))
@@ -653,17 +686,6 @@ def _help_text(config: AstrBotConfig) -> str:
         config["help_text"] = default
         config.save_config()
     return default
-
-
-def _vault(config: Mapping[str, Any], store: BottleStore, folder: MediaFolder) -> Vault:
-    settings = BucketSettings.read(config)
-    enabled = bool(config.get("enabled"))
-    problem = settings.problem()
-    vault = Vault(store, folder, None if problem else connect(settings), enabled=enabled)
-    if enabled and problem:
-        vault.error = f"{problem}，附件仍然存在本地"
-        logger.warning(f"[漂流瓶] 存储桶没有启用：{vault.error}")
-    return vault
 
 
 def _probability(value: Any) -> float:

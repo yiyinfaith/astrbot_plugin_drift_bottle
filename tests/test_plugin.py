@@ -943,21 +943,23 @@ async def test_timer_edit_while_picked(plugin, monkeypatch):
     assert plugin.store.get(1).open_at == 0 and plugin.store.get(1).picker
 
 
-async def test_stop_while_backing_up(make, s3, monkeypatch):
+async def test_stop_while_uploading(make, s3, monkeypatch):
+    """停用时正在把数据写成文件，临时文件不能留下，改动要传完。"""
     plugin, started, loop = make(bucket=s3.config), asyncio.Event(), asyncio.get_running_loop()
+    await plugin.vault.sync()
+    snapshot = plugin.store.snapshot
+
+    def slow(*args):
+        loop.call_soon_threadsafe(started.set)
+        time.sleep(0.3)
+        return snapshot(*args)
+
     await throw(plugin, "你好")
-
-    def slow(path):
-        with path.open("wb") as output:
-            loop.call_soon_threadsafe(started.set)
-            time.sleep(0.3)
-            output.write(b"x")
-
-    monkeypatch.setattr(plugin.store, "backup", slow)
+    monkeypatch.setattr(plugin.store, "snapshot", slow)
     await plugin.initialize()
     await started.wait()
     await asyncio.wait_for(plugin.terminate(), 5)
-    assert files(plugin) == []
+    assert files(plugin) == [] and s3.contents() == ["你好"] and not unsaved(plugin)
 
 
 async def test_chatter_is_not_woken(plugin):
@@ -1352,14 +1354,14 @@ vault_module = sys.modules[main.Vault.__module__]
 
 
 class FakeS3:
-    """记录收到的文件；down 不为空时所有请求都返回这个错误码。"""
+    """记录收到的文件，每个桶单独放；down 里的桶所有请求都返回没有权限。"""
 
     def __init__(self):
-        self.files, self.down, self.requests = {}, "", 0
+        self.files, self.down, self.requests, self.etag = {}, set(), [], True
 
     async def handle(self, request):
-        self.requests += 1
-        name = request.path.removeprefix("/box/")
+        name = request.path.removeprefix("/")
+        self.requests.append((request.method, name))
         body = await request.read()
         assert request.headers["x-amz-content-sha256"] == hashlib.sha256(body).hexdigest()
         # 按实际收到的地址和请求头重算签名
@@ -1375,19 +1377,33 @@ class FakeS3:
         )
         assert request.headers["Authorization"] == signed["Authorization"]
         assert request.headers["Accept-Encoding"] == "identity"
-        if self.down:
-            return web.Response(status=403, text=f"<Error><Code>{self.down}</Code></Error>")
+        if name.partition("/")[0] in self.down:
+            return web.Response(status=403, text="<Error><Code>AccessDenied</Code></Error>")
         if request.method == "PUT":
             self.files[name] = body
-        elif request.method == "DELETE":
+            return web.Response()
+        if request.method == "DELETE":
             self.files.pop(name, None)
             return web.Response(status=204)
-        elif name not in self.files:
+        if name not in self.files:
             return web.Response(status=404, text="<Error><Code>NoSuchKey</Code></Error>")
-        return web.Response(body=b"" if request.method == "PUT" else self.files[name])
+        content = self.files[name]
+        headers = {"ETag": f'"{hashlib.md5(content).hexdigest()}"'} if self.etag else {}
+        return web.Response(body=content, headers=headers)
 
-    def attachments(self):
-        return sorted(name for name in self.files if "backup" not in name)
+    def names(self, box="box"):
+        return sorted(name for name in self.files if name.startswith(f"{box}/"))
+
+    def attachments(self, box="box"):
+        return [name for name in self.names(box) if not name.endswith(".db")]
+
+    def contents(self, box="box"):
+        """桶里的数据库有哪些瓶子。"""
+        db = sqlite3.connect(":memory:")
+        db.deserialize(self.files[f"{box}/目录/bottles.db"])
+        rows = db.execute("SELECT content FROM bottles ORDER BY id").fetchall()
+        db.close()
+        return [row[0] for row in rows]
 
 
 @pytest.fixture
@@ -1411,104 +1427,378 @@ async def s3():
     await runner.cleanup()
 
 
+def data_files(plugin):
+    """插件数据目录里的数据库文件。"""
+    return sorted(p.name for p in plugin.folder.root.parent.iterdir() if ".db" in p.name)
+
+
+def unsaved(plugin):
+    return "unsaved.db" in data_files(plugin)
+
+
+async def retry(plugin):
+    """不等重试时间，马上再同步。"""
+    plugin.vault._troubled.clear()
+    await plugin.vault.sync()
+
+
 async def throw_picture(plugin, picture, text="看图"):
-    await run(
+    return await run(
         plugin.throw_bottle, Event(chain=[Comp.Plain(f"/扔漂流瓶 {text}"), Comp.Image.fromFileSystem(str(picture))])
     )
 
 
-async def test_bucket_round_trip(make, picture, s3):
+async def storage(plugin):
+    status = (await plugin.web.bottles({}))["storage"]
+    assert_no_full_stop(status["error"])
+    return status
+
+
+async def test_bucket_holds_everything(make, picture, s3):
     plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
     await throw_picture(plugin, picture)
+    assert unsaved(plugin)  # 还没上传的改动先落盘
     await plugin.vault.sync()
     [name] = s3.attachments()
-    assert name.startswith("目录/") and s3.files[name] == PNG
-    assert any(key.startswith("目录/backup/bottles-") for key in s3.files)
-    [local] = files(plugin)  # 刚上传的本地还留着，过期后才清理
-    os.utime(plugin.folder.root / local, (1, 1))
+    assert name.startswith("box/目录/") and s3.files[name] == PNG and s3.contents() == ["看图"]
+    assert files(plugin) == [] and data_files(plugin) == []  # 核对完本地的马上删掉
+    status = await storage(plugin)
+    assert (
+        status["home"] == "box（127.0.0.1）" and not status["error"] and not status["switching"] and not status["old"]
+    )
+    requests = len(s3.requests)
     await plugin.vault.sync()
-    assert files(plugin) == []
-    data = await plugin.web.bottles({})
-    assert data["summary"]["remote_files"] == 1 and data["bucket"] == {"enabled": True, "error": ""}
+    assert len(s3.requests) == requests  # 没有改动就不上传
     [item] = (await plugin.web.bottle({"id": 1}))["attachments"]
     assert not item["missing"] and (await plugin.web.preview({"id": item["id"]}))["url"].startswith("data:image/png")
-    (plugin.folder.root / local).unlink()
+    plugin.folder.remove(files(plugin))
     event, _ = await pick(plugin)
     # 要从桶里下载的，先发文字再发附件
-    assert [type(chain[0]) for chain in event.sent] == [Comp.Plain, Comp.Image] and files(plugin) == [local]
+    assert [type(chain[0]) for chain in event.sent] == [Comp.Plain, Comp.Image]
+    [local] = files(plugin)
+    await plugin.vault.sync()
+    assert files(plugin) == [local]  # 刚发出去的，协议端可能还要来取
+    plugin.vault._used[local] -= vault_module.KEEP_SECONDS
+    await plugin.vault.sync()
+    assert files(plugin) == []
     await plugin.web.delete({"ids": [1]})
     await plugin.vault.sync()
-    assert s3.attachments() == [] and plugin.store.trash() == [] and files(plugin) == []
+    assert s3.names() == ["box/目录/bottles.db"] and s3.contents() == []
+
+
+async def test_bucket_data_survives_restart_and_reinstall(make, picture, s3, tmp_path):
+    plugin = make(bucket=s3.config)
+    await plugin.initialize()
+    await throw_picture(plugin, picture)
+    await plugin.terminate()  # 停用时把改动传完
+    assert s3.contents() == ["看图"] and data_files(plugin) == []
+    plugin = make(bucket=s3.config)
+    assert "还在准备" in await wait_less(plugin, plugin.remaining_bottles, Event(user="2"))
+    await plugin.vault.sync()
+    assert "还漂着 1 个" in await run(plugin.remaining_bottles, Event(user="2"))
+    await plugin.vault.sync()
+    await plugin.terminate()
+    (tmp_path / "buckets.json").unlink()  # 换了服务器或重装，只剩配置
+    plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
+    event, _ = await pick(plugin)
+    assert "看图" in event.sent[0][0].text and isinstance(event.sent[1][0], Comp.Image)
+
+
+async def wait_less(plugin, handler, *args):
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(vault_module, "WAIT_SECONDS", 0.01)
+        return await run(handler, *args)
+
+
+async def test_bucket_crash_keeps_unsent_changes(make, s3):
+    """改动还没上传就断电了，下次启动接着传。"""
+    plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
+    await throw(plugin, "断电前")
+    assert s3.contents() == []
+    plugin.store.close()
+    plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
+    assert plugin.store.get(1).content == "断电前" and s3.contents() == ["断电前"] and not unsaved(plugin)
 
 
 async def test_bucket_outage(make, picture, s3):
     plugin = make(bucket=s3.config)
-    s3.down = "AccessDenied"
-    await throw_picture(plugin, picture)  # 桶坏了照样能扔
     await plugin.vault.sync()
-    assert "没有权限" in plugin.vault.error and len(files(plugin)) == 1
-    assert_no_full_stop(plugin.vault.error)
-    s3.down = ""
-    requests = s3.requests
+    s3.down = {"box"}
+    assert "编号是 1" in await throw_picture(plugin, picture)  # 桶坏了照样能扔
+    await plugin.vault.sync()
+    assert "没有权限" in (await storage(plugin))["error"] and len(files(plugin)) == 1 and unsaved(plugin)
+    s3.down = set()
+    requests = len(s3.requests)
     await plugin.vault.sync()  # 还没到重试时间，原因继续显示
-    assert s3.requests == requests and "没有权限" in plugin.vault.error
-    plugin.vault._troubled.clear()
-    await plugin.vault.sync()
-    assert plugin.vault.error == "" and len(s3.attachments()) == 1
+    assert len(s3.requests) == requests and "没有权限" in plugin.vault.error
+    await retry(plugin)
+    assert plugin.vault.error == "" and len(s3.attachments()) == 1 and files(plugin) == [] and not unsaved(plugin)
     # 桶里取不出来时文字照发，提示可以重新取；真的丢了才说丢失
-    [local] = files(plugin)
-    (plugin.folder.root / local).unlink()
-    s3.down = "AccessDenied"
+    s3.down = {"box"}
     event, _ = await pick(plugin)
     assert "丢失" not in event.sent[0][0].text and "图片 没发出来" in event.sent[1][0].text
     await refused(plugin.web.preview({"id": 1}), "存储桶出错")
-    s3.down = ""
-    s3.files.clear()
+    s3.down = set()
+    for name in s3.attachments():
+        del s3.files[name]
     event = Event(user="2")
     await run(plugin.my_bottles, event, "1")
     assert "图片 已经丢失" in event.sent[1][0].text and files(plugin) == []
+
+
+async def test_bucket_unreachable_at_start(make, s3):
+    plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
+    await throw(plugin, "你好")
+    await plugin.vault.sync()
+    await plugin.terminate()
+    s3.down = {"box"}
+    plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
+    assert "读不出存在 box（127.0.0.1） 里的漂流瓶数据：没有权限" in plugin.vault.error
+    for handler in (plugin.throw_bottle, plugin.pick_bottle, plugin.bottle_ranking):
+        assert "请联系管理员" in await run(handler, Event("/扔漂流瓶 你好"))
+    assert "请联系管理员" in await run(plugin.my_bottles, Event(), "")
+    await plugin.terminate()  # 没读出来过，停用时不能用空的盖掉
+    s3.down = set()
+    assert s3.contents() == ["你好"]
+    plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
+    assert plugin.store.get(1).content == "你好" and plugin.vault.error == ""
 
 
 async def test_bucket_switched_on_later_and_off(make, picture, s3):
     plugin = make()
     await throw_picture(plugin, picture)
     await plugin.vault.sync()
-    assert s3.requests == 0
+    assert s3.requests == [] and data_files(plugin)[0] == "bottles.db" and len(files(plugin)) == 1
+    await plugin.terminate()
+    plugin = make(bucket=s3.config)
+    await throw(plugin, "搬之前")  # 本地有数据时不用等
+    await plugin.vault.sync()
+    assert len(s3.attachments()) == 1 and s3.contents() == ["看图", "搬之前"]
+    assert files(plugin) == [] and data_files(plugin) == []
+    await plugin.terminate()
+    plugin = make(bucket={**s3.config, "enabled": False})  # 关掉开关，全部搬回本地
+    await plugin.vault.sync()
+    assert len(files(plugin)) == 1 and "bottles.db" in data_files(plugin) and plugin.store.local
+    status = await storage(plugin)
+    assert status["home"] == "" and [(old["name"], old["left"]) for old in status["old"]] == [("box（127.0.0.1）", 0)]
+    s3.down = {"box"}
+    event, _ = await pick(plugin)
+    assert "看图" in event.sent[0][0].text or "搬之前" in event.sent[0][0].text
+    s3.down = set()
+    assert len(s3.attachments()) == 1  # 桶里的由管理员决定删不删
+    await plugin.web.leave({"key": status["old"][0]["key"], "delete": True})
+    await plugin.vault.sync()
+    assert s3.files == {} and (await storage(plugin))["old"] == [] and len(files(plugin)) == 1
+
+
+async def test_change_bucket_directly(make, picture, s3):
+    """直接改配置：旧桶里的自动搬到新桶，搬完由管理员删旧桶的文件。"""
+    plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
+    for text in ("一", "二", "三"):
+        await throw_picture(plugin, picture, text)
+    await plugin.vault.sync()
+    s3.files["box/目录/别人的文件.txt"] = b"x"
+    await plugin.terminate()
+    other = {**s3.config, "bucket": "new"}
+    plugin = make(bucket=other)
+    old = plugin.vault.home
+    await plugin.vault.sync()
+    assert len(s3.attachments("new")) == 3 and s3.contents("new") == ["一", "二", "三"] and files(plugin) == []
+    assert [(x["key"], x["left"]) for x in (await storage(plugin))["old"]] == [(old, 0)]
+    await plugin.web.delete({"ids": [1]})
+    await plugin.vault.sync()
+    assert len(s3.attachments("new")) == 2 and len(s3.attachments("box")) == 4
+    await refused(plugin.web.leave({"key": plugin.vault.home, "delete": True}), "找不到这个旧存储桶")
+    await plugin.web.leave({"key": old, "delete": True})
+    await plugin.vault.sync()
+    assert s3.names("box") == ["box/目录/别人的文件.txt"] and len(s3.attachments("new")) == 2
+    assert "key" not in str((await storage(plugin))["old"]) and old not in plugin.vault._places.buckets
+    event, _ = await pick(plugin)
+    assert isinstance(event.sent[1][0], Comp.Image)
+
+
+async def test_change_bucket_is_resumable(make, picture, s3, monkeypatch):
+    """搬到一半旧桶断了：已经搬的能用，没搬的留着，旧桶不能删，重启后接着搬。"""
+    plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
+    for text in ("一", "二", "三"):
+        await throw_picture(plugin, picture, text)
+    await plugin.vault.sync()
+    await plugin.terminate()
+    other = {**s3.config, "bucket": "new"}
+    plugin = make(bucket=other)
+    old, moved, download = plugin.vault.home, 0, plugin.vault._download
+
+    async def breaking(item, home):
+        nonlocal moved
+        if moved:
+            s3.down = {"box"}
+        moved += 1
+        return await download(item, home)
+
+    monkeypatch.setattr(plugin.vault, "_download", breaking)
+    await plugin.vault.sync()
+    assert len(s3.attachments("new")) == 1 and "没有权限" in plugin.vault.error
+    assert (await storage(plugin))["old"][0]["left"] == 2
+    await refused(plugin.web.leave({"key": old, "delete": True}), "还没搬完")
+    await plugin.terminate()
+    s3.down = set()
+    plugin = make(bucket=other)
+    await plugin.vault.sync()
+    assert len(s3.attachments("new")) == 3 and (await storage(plugin))["old"][0]["left"] == 0
+
+
+async def test_bring_home_then_change_bucket(make, picture, s3):
+    plugin = make(bucket=dict(s3.config))
+    await plugin.vault.sync()
+    await throw_picture(plugin, picture)
+    await plugin.vault.sync()
+    assert plugin._bring_home() == {} and plugin.config["bucket"]["enabled"] is False and plugin.config.saved
+    assert (await storage(plugin))["switching"]
+    await plugin.vault.sync()
+    [local] = files(plugin)
+    assert "bottles.db" in data_files(plugin) and not unsaved(plugin)
+    await plugin.terminate()
+    s3.down = {"box"}  # 旧桶已经停用，本地有的就从本地搬
+    plugin = make(bucket={**s3.config, "bucket": "new"})
+    await plugin.vault.sync()
+    assert s3.attachments("new") == [f"new/目录/{local}"] and files(plugin) == [] and plugin.vault.error == ""
+    [old] = (await storage(plugin))["old"]
+    await plugin.web.leave({"key": old["key"], "delete": False})  # 留着文件，只忘掉连接信息
+    assert (await storage(plugin))["old"] == [] and len(s3.attachments("box")) == 1
+
+
+async def test_local_copy_is_used_before_old_bucket(make, picture, s3):
+    """本地和旧桶都有时用本地的，不从旧桶下载。"""
+    plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
+    await throw_picture(plugin, picture)
+    await plugin.vault.sync()
+    await plugin.vault.fetch(plugin.store.get(1).attachments[0])
+    await plugin.terminate()
+    plugin = make(bucket={**s3.config, "bucket": "new"})
+    s3.requests.clear()
+    await plugin.vault.sync()
+    assert len(s3.attachments("new")) == 1
+    assert [name for method, name in s3.requests if method == "GET" and name.startswith("box/")] == [
+        "box/目录/bottles.db"
+    ]
+
+
+async def test_same_bucket_written_differently(make, picture, s3):
+    """同一个桶的地址换了写法，不能当成旧桶把正在用的文件删掉。"""
+    plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
+    await throw_picture(plugin, picture)
+    await plugin.vault.sync()
+    before = s3.names()
+    await plugin.terminate()
+    plugin = make(bucket={**s3.config, "endpoint": s3.config["endpoint"].replace("127.0.0.1", "localhost")})
+    await plugin.vault.sync()
+    status = await storage(plugin)
+    assert status["home"] == "box（localhost）" and status["old"] == [] and not status["switching"]
+    assert s3.names() == before and await plugin.vault.fetch(plugin.store.get(1).attachments[0])
+
+
+async def test_purge_never_touches_the_bucket_in_use(make, picture, s3):
+    """换桶时旧地址刚好连不上，没认出是同一个桶；删旧桶之前要再认一次。"""
+    plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
+    await throw_picture(plugin, picture)
+    await plugin.vault.sync()
+    plugin.vault.bring_home()
+    await plugin.vault.sync()
+    await plugin.terminate()
+    plugin = make(bucket={**s3.config, "endpoint": s3.config["endpoint"].replace("127.0.0.1", "localhost")})
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(plugin.vault, "_twin", lambda key: asyncio.sleep(0))
+        await plugin.vault.sync()
+    before = s3.names()
+    [old] = (await storage(plugin))["old"]
+    await plugin.web.leave({"key": old["key"], "delete": True})
+    await plugin.vault.sync()
+    assert s3.names() == before and (await storage(plugin))["old"] == []
+
+
+async def test_bucket_with_other_data_is_not_overwritten(make, s3):
+    db = sqlite3.connect(":memory:")
+    db.executescript("".join(sys.modules[main.BottleStore.__module__].MIGRATIONS))
+    count = len(sys.modules[main.BottleStore.__module__].MIGRATIONS)
+    db.executescript(
+        "INSERT INTO bottles (content, sender_platform, sender_id, sender_name, scope, scope_name, thrown_at)"
+        f" VALUES ('别人的', 'aiocqhttp', '1', '小明', 'aiocqhttp:100', '群', 1); PRAGMA user_version = {count};"
+    )
+    theirs = s3.files["box/目录/bottles.db"] = db.serialize()
+    db.close()
+    plugin = make()
+    await throw(plugin, "我的")
     await plugin.terminate()
     plugin = make(bucket=s3.config)
     await plugin.vault.sync()
-    assert len(s3.attachments()) == 1  # 以前的附件也传上去
-    [local] = files(plugin)
-    (plugin.folder.root / local).unlink()
+    status = await storage(plugin)
+    assert "已经有另一份漂流瓶数据" in status["error"] and status["home"] == "" and status["switching"]
+    assert s3.files["box/目录/bottles.db"] == theirs and plugin.store.get(1).content == "我的"
+    await plugin.web.delete({"ids": [1]})  # 按提示删掉现在的，就用桶里的
+    await retry(plugin)
+    assert plugin.store.get(1).content == "别人的" and plugin.vault.error == "" and data_files(plugin) == []
+
+
+async def test_restored_snapshot_does_not_replace_newer_bucket(make, s3, tmp_path):
+    """服务器恢复了打开存储桶之前的快照，不能用旧数据盖掉桶里的；自己搬回本地后再打开则没有问题。"""
+    plugin = make()
+    await throw(plugin, "旧的")
     await plugin.terminate()
-    plugin = make(bucket={**s3.config, "enabled": False})
-    await throw_picture(plugin, picture, "新的")
+    snapshot = (tmp_path / "bottles.db").read_bytes()
+    plugin = make(bucket=dict(s3.config))
     await plugin.vault.sync()
-    assert len(s3.attachments()) == 1
-    event = Event()
-    await run(plugin.my_bottles, event, "1")
-    assert isinstance(event.sent[1][0], Comp.Image)  # 关掉以后，以前上传的还能读
-    await plugin.web.delete({"ids": [1]})
+    await throw(plugin, "新的")
     await plugin.vault.sync()
-    assert s3.attachments() == []
+    await plugin.terminate()
+    (tmp_path / "buckets.json").unlink()
+    (tmp_path / "bottles.db").write_bytes(snapshot)
+    plugin = make(bucket=dict(s3.config))
+    await plugin.vault.sync()
+    assert "比现在的新" in (await storage(plugin))["error"] and s3.contents() == ["旧的", "新的"]
+    await plugin.terminate()
+    (tmp_path / "bottles.db").unlink()
+    plugin = make(bucket=dict(s3.config))
+    await plugin.vault.sync()
+    assert plugin.store.get(2).content == "新的" and plugin.vault.error == ""
+    plugin.vault.bring_home()
+    await plugin.vault.sync()
+    await throw(plugin, "搬回来以后")
+    await plugin.terminate()
+    plugin = make(bucket=dict(s3.config))
+    await plugin.vault.sync()
+    assert s3.contents() == ["旧的", "新的", "搬回来以后"] and plugin.vault.error == ""
 
 
 async def test_bucket_upload_while_bottle_is_deleted(make, picture, s3, monkeypatch):
     plugin = make(bucket=s3.config)
-    await throw_picture(plugin, picture)
-    put = plugin.vault._bucket.put
-
-    async def slow_put(*args):
-        await put(*args)
-        await plugin.web.delete({"ids": [1]})
-
-    monkeypatch.setattr(plugin.vault._bucket, "put", slow_put)
     await plugin.vault.sync()
-    assert s3.attachments() == [] and plugin.store.trash() == []
+    await throw_picture(plugin, picture)
+    put = plugin.vault._put
+
+    async def slow_put(bucket, name, *args):
+        await put(bucket, name, *args)
+        if name.endswith(".png"):
+            await plugin.web.delete({"ids": [1]})
+
+    monkeypatch.setattr(plugin.vault, "_put", slow_put)
+    await plugin.vault.sync()
+    assert s3.attachments() == [] and s3.contents() == [] and files(plugin) == []
 
 
-async def test_bucket_address_is_a_web_page(make, picture, server):
-    """地址填成对什么请求都返回网页的服务时，本地的附件不能删，也不能把网页当成附件。"""
+async def test_bucket_address_is_a_web_page(make, picture):
+    """地址填成对什么请求都返回网页的服务时，本地的数据不能删。"""
     app = web.Application()
 
     async def page(_):
@@ -1522,162 +1812,213 @@ async def test_bucket_address_is_a_web_page(make, picture, server):
     address = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
     settings = {"enabled": True, "endpoint": address, "bucket": "box", "access_key": "id", "secret_key": "key"}
     plugin = make(bucket=settings)
+    await plugin.vault.sync()
+    assert "请检查接口地址" in plugin.vault.error
     await throw_picture(plugin, picture)
-    await plugin.vault.sync()
-    [item] = plugin.store.get(1).attachments
-    path = plugin.folder.path(item)
-    os.utime(path, (1, 1))
-    await plugin.vault.sync()
-    assert path.read_bytes() == PNG and "请检查接口地址" in plugin.vault.error
-    path.unlink()
-    with pytest.raises(bucket_module.BucketError):
-        await plugin.vault.fetch(item)
-    assert files(plugin) == []
+    await retry(plugin)
+    assert plugin.store.local and len(files(plugin)) == 1 and plugin.store.get(1).content == "看图"
     await runner.cleanup()
 
 
-async def test_bucket_upload_with_lost_response(make, picture, s3, monkeypatch):
-    """桶已经收到、应答却断了，这时删掉瓶子也要把桶里的清理掉；没删就重新上传。"""
+@pytest.mark.parametrize("etag", [True, False])
+async def test_bucket_damaged_upload_keeps_local(make, picture, s3, monkeypatch, etag):
+    """桶里收到的内容坏了但大小一样，本地的不能删；服务器不给校验值时读回来核对。"""
+    s3.etag = etag
     plugin = make(bucket=s3.config)
-    await throw_picture(plugin, picture)
-    await throw_picture(plugin, picture)
-    put = plugin.vault._bucket.put
-
-    async def lost(*args):
-        await put(*args)
-        raise TimeoutError
-
-    monkeypatch.setattr(plugin.vault._bucket, "put", lost)
     await plugin.vault.sync()
-    assert len(s3.attachments()) == 2 and plugin.store.trash() == []
+    await throw_picture(plugin, picture)
+    put = bucket_module.Bucket.put
+
+    async def damaging(self, name, path, mime="application/octet-stream"):
+        await put(self, name, path, mime)
+        for key in s3.attachments():
+            s3.files[key] = bytes(len(s3.files[key]))
+
+    monkeypatch.setattr(bucket_module.Bucket, "put", damaging)
+    await plugin.vault.sync()
+    assert len(files(plugin)) == 1 and "不一样" in plugin.vault.error
+    monkeypatch.undo()
+    await retry(plugin)
+    assert files(plugin) == [] and s3.files[s3.attachments()[0]] == PNG and plugin.vault.error == ""
+
+
+async def test_bucket_upload_with_lost_response(make, picture, s3, monkeypatch):
+    """桶已经收到、应答却断了，这时删掉瓶子也要把桶里的清理掉；没删的不用再传一遍。"""
+    plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
+    await throw_picture(plugin, picture)
+    await throw_picture(plugin, picture)
+    put = bucket_module.Bucket.put
+
+    async def lost(self, name, *args):
+        await put(self, name, *args)
+        if name.endswith(".png"):
+            raise TimeoutError
+
+    monkeypatch.setattr(bucket_module.Bucket, "put", lost)
+    await plugin.vault.sync()
+    assert len(s3.attachments()) == 2 and "连接超时" in plugin.vault.error
     await plugin.web.delete({"ids": [1]})
-    monkeypatch.setattr(plugin.vault._bucket, "put", put)
-    plugin.vault._troubled.clear()
-    await plugin.vault.sync()
+    monkeypatch.undo()
+    s3.requests.clear()
+    await retry(plugin)
     [item] = plugin.store.get(2).attachments
-    assert item.remote and len(s3.attachments()) == 1 and s3.attachments()[0].endswith(item.path)
+    assert item.home and s3.attachments() == [f"box/目录/{item.path}"]
+    assert not [name for method, name in s3.requests if method == "PUT" and name.endswith(".png")]
     assert plugin.store._all("SELECT * FROM trash") == []
 
 
 async def test_bucket_rejecting_some_files_does_not_block_others(make, picture, s3, monkeypatch):
     plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
     for i in range(4):
         await throw_picture(plugin, picture, str(i))
-    put, bad = plugin.vault._bucket.put, [plugin.store.get(i).attachments[0].path for i in (1, 2)]
+    put, bad = plugin.vault._put, [plugin.store.get(i).attachments[0].path for i in (1, 2)]
 
-    async def picky_put(name, *args):
+    async def picky_put(bucket, name, *args):
         if name in bad:
             raise bucket_module.BucketError("服务器返回 413")
-        await put(name, *args)
+        await put(bucket, name, *args)
 
-    monkeypatch.setattr(plugin.vault._bucket, "put", picky_put)
+    monkeypatch.setattr(plugin.vault, "_put", picky_put)
     await plugin.vault.sync()
     await plugin.vault.sync()
-    assert len(s3.attachments()) == 2 and "413" in plugin.vault.error
+    assert len(s3.attachments()) == 2 and "413" in plugin.vault.error and s3.contents() == ["0", "1", "2", "3"]
 
 
-async def test_bucket_keeps_local_copy_until_verified(make, picture, s3):
+async def test_bucket_file_in_use_is_kept(make, picture, s3, monkeypatch):
+    """上传时刚好有人捡到，正在发送的本地文件不能删。"""
     plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
     await throw_picture(plugin, picture)
-    await plugin.vault.sync()
-    [local] = files(plugin)
-    os.utime(plugin.folder.root / local, (1, 1))
-    s3.down = "AccessDenied"
-    await plugin.vault.sync()
-    assert files(plugin) == [local] and plugin.vault.error
-    s3.down = ""
-    s3.files.clear()  # 换了桶，或桶里的被删了
-    plugin.vault._troubled.clear()
-    await plugin.vault.sync()
-    assert files(plugin) == [local]
-    await plugin.vault.sync()
-    assert len(s3.attachments()) == 1
-
-
-async def test_bucket_cache_used_during_check_is_kept(make, picture, s3, monkeypatch):
-    plugin = make(bucket=s3.config)
-    await throw_picture(plugin, picture)
-    await plugin.vault.sync()
     [item] = plugin.store.get(1).attachments
-    os.utime(plugin.folder.path(item), (1, 1))
-    size = plugin.vault._bucket.size
+    put = plugin.vault._put
 
-    async def slow_size(name):
+    async def slow_put(*args):
         await plugin.vault.fetch(item)
-        return await size(name)
+        await put(*args)
 
-    monkeypatch.setattr(plugin.vault._bucket, "size", slow_size)
+    monkeypatch.setattr(plugin.vault, "_put", slow_put)
     await plugin.vault.sync()
-    assert plugin.vault.local(item)
+    assert plugin.vault.local(item) and len(s3.attachments()) == 1
 
 
-async def test_bucket_step_failures_are_isolated(make, picture, s3, monkeypatch):
-    """磁盘写满时备份失败，不影响清理缓存，原因要显示出来。"""
+async def test_bucket_when_disk_is_full(make, s3, monkeypatch):
+    """暂存失败不影响扔，原因要显示出来。"""
     plugin = make(bucket=s3.config)
-    await throw_picture(plugin, picture)
+    await plugin.vault.sync()
 
-    def full(path):
+    def full(*args):
         raise sqlite3.OperationalError("database or disk is full")
 
-    monkeypatch.setattr(plugin.store, "backup", full)
+    monkeypatch.setattr(plugin.store, "_keep", full)
+    monkeypatch.setattr(plugin.store, "snapshot", full)
+    assert "编号是 1" in await throw(plugin, "你好")
     await plugin.vault.sync()
-    [local] = files(plugin)
-    os.utime(plugin.folder.root / local, (1, 1))
-    await plugin.vault.sync()
-    assert files(plugin) == [] and "disk is full" in plugin.vault.error
-
-
-async def test_bucket_backup_once_an_hour_and_overwrites(make, s3):
-    plugin = make(bucket=s3.config)
-    await throw(plugin, "a")
-    await plugin.vault.sync()
-    [(key, first)] = s3.files.items()
-    assert key.endswith(f"backup/bottles-{datetime.now().isoweekday()}.db")
-    requests = s3.requests
-    await throw(plugin, "b")
-    await plugin.vault.sync()
-    assert s3.requests == requests and plugin.vault.error == ""
-    plugin.vault._backup_at = float("-inf")
-    await plugin.vault.sync()
-    assert list(s3.files) == [key] and s3.files[key] != first
+    assert "disk is full" in plugin.vault.error
+    monkeypatch.undo()
+    await retry(plugin)
+    assert s3.contents() == ["你好"] and plugin.vault.error == ""
 
 
 async def test_bucket_download_while_bottle_is_deleted(make, picture, s3, monkeypatch):
     plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
     await throw_picture(plugin, picture)
     await plugin.vault.sync()
     [item] = plugin.store.get(1).attachments
-    plugin.folder.path(item).unlink()
-    get = plugin.vault._bucket.get
+    download = plugin.vault._download
 
-    async def slow_get(*args):
+    async def slow_download(*args):
+        result = await download(*args)
         await plugin.web.delete({"ids": [1]})
-        return await get(*args)
+        return result
 
-    monkeypatch.setattr(plugin.vault._bucket, "get", slow_get)
+    monkeypatch.setattr(plugin.vault, "_download", slow_download)
     assert await plugin.vault.fetch(item) is None
     assert files(plugin) == []
 
 
-async def test_bucket_backup_can_be_restored(make, s3, tmp_path):
+async def test_changes_are_uploaded_in_the_background(make, picture, s3, monkeypatch):
+    monkeypatch.setattr(main, "GATHER_SECONDS", 0.01)
     plugin = make(bucket=s3.config)
-    await plugin.vault.sync()
-    assert s3.files == {}  # 没有瓶子时不备份，免得盖掉以前的
-    await throw(plugin, "重要")
-    await plugin.vault.sync()
-    [content] = s3.files.values()
-    (tmp_path / "restored.db").write_bytes(content)
-    db = sqlite3.connect(tmp_path / "restored.db")
-    assert db.execute("SELECT content FROM bottles").fetchall() == [("重要",)]
-    db.close()
+    await plugin.initialize()
+    await throw_picture(plugin, picture)
+    await pick(plugin)
+    async with asyncio.timeout(5):
+        while plugin.store.dirty or not s3.attachments():
+            await asyncio.sleep(0.02)
+    assert s3.contents() == ["看图"]
 
 
-async def test_incomplete_bucket_settings(make, picture):
-    plugin = make(bucket={"enabled": True, "endpoint": "https://x.com", "bucket": "b"})
-    assert not plugin.vault.enabled and "Access Key、Secret Key" in plugin.vault.error
+async def test_writes_during_the_move_are_kept(make, s3, monkeypatch):
+    """搬数据的时候还在扔瓶子，一个都不能丢。"""
+    plugin = make()
+    await throw(plugin, "一")
+    await plugin.terminate()
+    plugin = make(bucket=s3.config)
+    put = plugin.vault._put
+
+    async def slow_put(*args):
+        await put(*args)
+        monkeypatch.setattr(plugin.vault, "_put", put)
+        await throw(plugin, "二")
+
+    monkeypatch.setattr(plugin.vault, "_put", slow_put)
+    await plugin.vault.sync()
+    assert s3.contents() == ["一", "二"] and data_files(plugin) == []
+
+
+async def test_incomplete_bucket_settings(make, picture, s3):
+    broken = {"enabled": True, "endpoint": "https://x.com", "bucket": "b"}
+    plugin = make(bucket=broken)
     await throw_picture(plugin, picture)
     await plugin.vault.sync()
-    assert len(files(plugin)) == 1 and "还没有填" in plugin.vault.error
+    assert len(files(plugin)) == 1 and "Access Key、Secret Key，数据仍然存在本地" in (await storage(plugin))["error"]
+    await plugin.terminate()
+    plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
+    await plugin.terminate()
+    plugin = make(bucket=broken)  # 换桶时只填了一半，继续用原来的桶
+    await plugin.vault.sync()
+    assert "仍然存在 box（127.0.0.1） 里" in plugin.vault.error and plugin.store.get(1) and plugin.store.dirty is False
+
+
+async def test_changed_secret_is_remembered(make, s3):
+    plugin = make(bucket=s3.config)
+    await plugin.vault.sync()
+    await plugin.terminate()
+    plugin = make(bucket={**s3.config, "region": "us-east-1"})
+    await plugin.vault.sync()
+    assert plugin.vault._places.buckets[plugin.vault.home].region == "us-east-1"
+    assert plugin.vault.error == "" and not (await storage(plugin))["old"]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_upgrade_from_attachments_in_bucket(make, picture, s3, tmp_path, enabled):
+    """最初的版本只把附件存进桶里，升级后跟着开关搬。"""
+    plugin = make(bucket=s3.config)
+    await throw_picture_locally(plugin, picture)
+    [local] = files(plugin)
+    s3.files[f"box/目录/{local}"] = PNG
+    plugin.folder.remove([local])
+    plugin.store._db.executescript(
+        "UPDATE attachments SET home = 'bucket'; INSERT INTO trash VALUES ('old.png', 'bucket');"
+    )
+    plugin.store.close()
+    s3.files["box/目录/old.png"] = b"x"
+    plugin = make(bucket={**s3.config, "enabled": enabled})
+    await plugin.vault.sync()
+    assert plugin.vault.error == "" and await plugin.vault.fetch(plugin.store.get(1).attachments[0])
+    if enabled:
+        assert s3.attachments() == [f"box/目录/{local}"] and s3.contents() == ["看图"]
+    else:
+        assert files(plugin) == [local] and (await storage(plugin))["old"][0]["left"] == 0
+
+
+async def throw_picture_locally(plugin, picture):
+    plugin.vault._ready.set()
+    await throw_picture(plugin, picture)
 
 
 def test_signature_matches_aws_example():
@@ -1740,7 +2081,7 @@ def test_bucket_addresses(endpoint, region, base):
     config = {"endpoint": endpoint, "bucket": "box", "access_key": "a", "secret_key": "b"}
     settings = main.BucketSettings.read(config)
     assert settings.problem() == ""
-    client = main.connect(settings)
+    client = bucket_module.connect(settings)
     assert (client._region, client._base + client._path) == (region, base)
     assert isinstance(client, bucket_module.AzureBucket) == ("windows.net" in endpoint)
 

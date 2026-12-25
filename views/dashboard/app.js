@@ -90,7 +90,7 @@ async function load() {
   }
 }
 
-function renderSummary({ summary, isolated, bucket }) {
+function renderSummary({ summary, isolated, storage }) {
   for (const node of document.querySelectorAll("[data-count]")) node.textContent = summary[node.dataset.count];
   $("metric-floating").textContent = summary.floating;
   $("metric-sealed").textContent = summary.sealed ? `其中 ${summary.sealed} 个还没到时间` : "等着被捡走";
@@ -98,11 +98,8 @@ function renderSummary({ summary, isolated, bucket }) {
   $("metric-rate").textContent = summary.total ? `占全部的 ${Math.round((summary.picked / summary.total) * 100)}%` : "还没有漂流瓶";
   $("metric-average").textContent = summary.average_seconds === null ? "—" : duration(summary.average_seconds);
   $("metric-size").textContent = size(summary.bytes);
-  $("metric-files").textContent = bucket.enabled || summary.remote_files
-    ? `${summary.files} 个附件，${summary.remote_files} 个在存储桶`
-    : `${summary.files} 个附件`;
-  $("bucket-error").textContent = bucket.error ? `存储桶出错：${bucket.error}` : "";
-  $("bucket-error").classList.toggle("hidden", !bucket.error);
+  $("metric-files").textContent = `${summary.files} 个附件`;
+  renderStorage(storage);
   $("sea-mode").textContent = isolated ? "群隔离已打开：每个群只能捡到本群的瓶子" : "所有群共享漂流瓶，可在插件配置里打开群隔离";
 
   const options = [el("option", { value: "" }, "全部群聊和私聊")];
@@ -115,6 +112,71 @@ function renderSummary({ summary, isolated, bucket }) {
   $("scope").value = state.scope;
   // 菜单开着时不重画，免得正要点的选项被换掉
   if (!scopeSelect.openState) scopeSelect.sync();
+}
+
+// ---------- 数据存放位置 ----------
+
+let storageTimer;
+
+/** 一直存在本地、也没用过存储桶时不显示。 */
+function renderStorage({ home, target, switching, moving, old, error }) {
+  const shown = home || target || switching || old.length || error;
+  $("storage").classList.toggle("hidden", !shown);
+  clearTimeout(storageTimer);
+  if (!shown) return;
+  const busy = switching || moving || old.some((item) => item.purging);
+  if (busy) storageTimer = setTimeout(refreshStorage, error ? 15000 : 3000);
+  const place = (name) => (name ? `存储桶 ${name}` : "本地");
+  let progress = "";
+  if (switching) progress = `正在搬到${place(target)}`;
+  else if (moving) progress = `正在搬附件，已完成 ${moving.done} / ${moving.total}`;
+  const line = (title, note, ...actions) => el("div", { class: "storage-row" },
+    el("div", { class: "attachment-info" }, el("strong", {}, title), note ? el("small", {}, note) : null),
+    el("div", { class: "attachment-actions" }, ...actions));
+  const action = (text, onclick, extra = "") => el("button", { type: "button", class: `row-action ${extra}`, onclick }, text);
+  const rows = [line(`漂流瓶存在${place(home)}`, progress, target ? action(home ? "搬回本地" : "留在本地", () => askBringHome(home)) : null)];
+  for (const item of old) {
+    if (item.purging) rows.push(line(`旧存储桶 ${item.name}`, "正在删除里面的漂流瓶文件"));
+    else if (item.left) rows.push(line(`旧存储桶 ${item.name}`, `还有 ${item.left} 个附件没搬完，先别停用`));
+    else {
+      rows.push(line(`旧存储桶 ${item.name}`, "已经全部搬走，不再使用",
+        action("保留旧桶文件", () => askLeave(item, false)), action("删除旧桶文件", () => askLeave(item, true), "danger-action")));
+    }
+  }
+  if (error) rows.push(el("p", { class: "report-box", role: "alert" }, `存储桶出错：${error}`));
+  $("storage").replaceChildren(...rows);
+}
+
+async function refreshStorage() {
+  try {
+    renderStorage(await bridge.apiGet("storage", {}));
+  } catch {
+    storageTimer = setTimeout(refreshStorage, 15000); // 插件可能正在重载
+  }
+}
+
+function askBringHome(home) {
+  ask({
+    title: home ? "把漂流瓶搬回本地？" : "不搬到存储桶了？", ok: home ? "搬回本地" : "留在本地",
+    text: home ? "文字、状态和附件都会搬回来，同时关掉配置里的存储桶开关。搬的时候照样能扔能捡" : "数据继续存在本地，同时关掉配置里的存储桶开关",
+    run: async () => {
+      await bridge.apiPost("bring_home", {});
+      return home ? "开始搬回本地" : "数据继续存在本地";
+    },
+  });
+}
+
+function askLeave({ key, name }, remove) {
+  ask({
+    title: remove ? "删除旧桶里的漂流瓶文件？" : "保留旧桶里的文件？", ok: remove ? "删除" : "保留", danger: remove,
+    text: remove
+      ? `只删除 ${name} 里属于漂流瓶的文件，不能恢复，桶里的其他文件不受影响`
+      : `${name} 里的文件不动，插件会忘掉它的密钥，以后要删只能自己去桶里删`,
+    run: async () => {
+      await bridge.apiPost("leave", { key, delete: remove });
+      return remove ? "开始删除旧桶里的文件" : "已保留旧桶里的文件";
+    },
+  });
 }
 
 function renderList({ items, total, page, pages }) {

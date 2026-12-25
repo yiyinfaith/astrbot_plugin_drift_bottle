@@ -103,12 +103,12 @@
   "bucket": {
     "type": "object",
     "description": "第三方存储桶",
-    "hint": "打开后附件存到存储桶，本地只留最近用过的。支持所有 S3 兼容的服务（AWS S3、Cloudflare R2、Google Cloud Storage、Backblaze B2、DigitalOcean、Wasabi、阿里云、腾讯云、华为云、MinIO 等）和 Azure Blob，各家的填法见 README",
+    "hint": "打开后漂流瓶的文字、状态和附件都存到存储桶，本地不再保留。支持所有 S3 兼容的服务（AWS S3、Cloudflare R2、Google Cloud Storage、Backblaze B2、DigitalOcean、Wasabi、阿里云、腾讯云、华为云、MinIO 等）和 Azure Blob，各家的填法见 README",
     "items": {
       "enabled": {
         "type": "bool",
         "description": "启用存储桶",
-        "hint": "关闭时附件存在本地。打开后，以前存在本地的附件也会自动上传，并且每天备份一次漂流瓶数据库。关闭后已经上传的仍然可以读取，请不要清空下面的配置",
+        "hint": "关闭时数据存在本地。打开后，本地的数据自动搬到存储桶，核对无误后马上删掉本地的；关闭后自动搬回本地。直接改成另一个桶时，旧桶里的数据会自动搬过去，搬完前旧桶不能停用。进度在管理页面查看",
         "default": false
       },
       "endpoint": {
@@ -144,7 +144,7 @@
       "prefix": {
         "type": "string",
         "description": "存放目录",
-        "hint": "文件放在桶里的哪个目录下。几个 AstrBot 共用一个桶时要填不同的目录",
+        "hint": "文件放在桶里的哪个目录下。几个 AstrBot 共用一个桶时必须填不同的目录，否则数据会互相覆盖",
         "default": "drift_bottle"
       },
       "addressing": {

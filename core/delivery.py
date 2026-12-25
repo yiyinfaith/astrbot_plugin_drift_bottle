@@ -47,8 +47,8 @@ async def deliver(
     oversized = [item.name for item in bottle.attachments if item.size > max_size]
     sendable = [item for item in bottle.attachments if item.size <= max_size]
     ready = [item for item in sendable if vault.local(item)]
-    remote = [item for item in sendable if item.remote and item not in ready]
-    missing = [item for item in sendable if item not in ready and item not in remote]
+    missing = [item for item in sendable if vault.lost(item)]
+    remote = [item for item in sendable if item not in ready and item not in missing]
     images = [item for item in ready if item.kind == "image"]
     # QQ 能把文字和图片放在一条消息里，官方接口一条只能带一张图；其他平台分开发，图片出问题时文字不会丢，也不会重复
     together = len(images) if platform == "aiocqhttp" else 1 if platform.startswith("qq_official") else 0
