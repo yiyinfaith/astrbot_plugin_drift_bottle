@@ -9,9 +9,9 @@ const PLATFORMS = {
 const KINDS = { image: "图片", video: "视频", record: "语音", file: "文件" };
 const TITLES = {
   "": ["全部漂流瓶", "每个瓶子的内容、去向和漂了多久"],
-  floating: ["还在漂的漂流瓶", "还没有被人捡走的瓶子"],
-  picked: ["已捡走的漂流瓶", "被谁捡走、漂了多久"],
-  reported: ["被举报的漂流瓶", "处理后删除瓶子，或忽略举报"],
+  floating: ["漂流中", "还没有被拾取的漂流瓶"],
+  picked: ["已拾取", "由谁拾取、漂流了多久"],
+  reported: ["举报处理", "核实后删除漂流瓶，或忽略举报"],
 };
 
 const state = { status: "", q: "", scope: "", sort: "newest", page: 1, selected: null, listRun: 0, detailRun: 0 };
@@ -58,7 +58,7 @@ function time(timestamp, seconds = false) {
 }
 
 const drifted = (bottle) => duration((bottle.picked?.at ?? Date.now() / 1000) - bottle.sea_at);
-const badge = (bottle) => el("span", { class: `badge ${bottle.picked ? "ok" : bottle.sealed ? "" : "drift"}` }, bottle.picked ? "已捡走" : bottle.sealed ? "定时" : "还在漂");
+const badge = (bottle) => el("span", { class: `badge ${bottle.picked ? "ok" : bottle.sealed ? "" : "drift"}` }, bottle.picked ? "已拾取" : bottle.sealed ? "定时" : "漂流中");
 const opening = (bottle) => `${time(bottle.open_at)} 以后才能被捡到`;
 
 let snackbarTimer;
@@ -93,7 +93,7 @@ async function load() {
 function renderSummary({ summary, isolated, storage }) {
   for (const node of document.querySelectorAll("[data-count]")) node.textContent = summary[node.dataset.count];
   $("metric-floating").textContent = summary.floating;
-  $("metric-sealed").textContent = summary.sealed ? `其中 ${summary.sealed} 个还没到时间` : "等着被捡走";
+  $("metric-sealed").textContent = summary.sealed ? `其中 ${summary.sealed} 个还没到时间` : "等待拾取";
   $("metric-picked").textContent = summary.picked;
   $("metric-rate").textContent = summary.total ? `占全部的 ${Math.round((summary.picked / summary.total) * 100)}%` : "还没有漂流瓶";
   $("metric-average").textContent = summary.average_seconds === null ? "—" : duration(summary.average_seconds);
@@ -114,37 +114,38 @@ function renderSummary({ summary, isolated, storage }) {
   if (!scopeSelect.openState) scopeSelect.sync();
 }
 
-// ---------- 数据存放位置 ----------
+// ---------- 数据存储位置 ----------
 
+const NOT_CONFIGURED = "还没有配置存储桶，请先在插件配置的「第三方存储桶」里填写并启用";
 let storageTimer;
 
-/** 一直存在本地、也没用过存储桶时不显示。 */
-function renderStorage({ home, target, switching, moving, old, error }) {
-  const shown = home || target || switching || old.length || error;
-  $("storage").classList.toggle("hidden", !shown);
+/** 三个按钮一直显示，现在用不了的点了会说明原因。 */
+function renderStorage(storage) {
+  const { home, target, switching, moving, old, error } = storage;
   clearTimeout(storageTimer);
-  if (!shown) return;
-  const busy = switching || moving || old.some((item) => item.purging);
-  if (busy) storageTimer = setTimeout(refreshStorage, error ? 15000 : 3000);
+  if (switching || moving || old.some((item) => item.purging)) storageTimer = setTimeout(refreshStorage, error ? 15000 : 3000);
   const place = (name) => (name ? `存储桶 ${name}` : "本地");
   let progress = "";
-  if (switching) progress = `正在搬到${place(target)}`;
-  else if (moving) progress = `正在搬附件，已完成 ${moving.done} / ${moving.total}`;
+  if (switching) progress = `，正在搬到${place(target)}`;
+  else if (moving) progress = `，正在搬附件，已完成 ${moving.done} / ${moving.total}`;
   const line = (title, note, ...actions) => el("div", { class: "storage-row" },
-    el("div", { class: "attachment-info" }, el("strong", {}, title), note ? el("small", {}, note) : null),
+    el("div", { class: "attachment-info" }, el("strong", {}, title), el("small", {}, note)),
     el("div", { class: "attachment-actions" }, ...actions));
   const action = (text, onclick, extra = "") => el("button", { type: "button", class: `row-action ${extra}`, onclick }, text);
-  const rows = [line(`漂流瓶存在${place(home)}`, progress, target ? action(home ? "搬回本地" : "留在本地", () => askBringHome(home)) : null)];
-  for (const item of old) {
-    if (item.purging) rows.push(line(`旧存储桶 ${item.name}`, "正在删除里面的漂流瓶文件"));
-    else if (item.left) rows.push(line(`旧存储桶 ${item.name}`, `还有 ${item.left} 个附件没搬完，先别停用`));
-    else {
-      rows.push(line(`旧存储桶 ${item.name}`, "已经全部搬走，不再使用",
-        action("保留旧桶文件", () => askLeave(item, false)), action("删除旧桶文件", () => askLeave(item, true), "danger-action")));
-    }
+  const note = (item) => {
+    if (!item) return "无";
+    if (item.purging) return `${item.name}，正在删除里面的漂流瓶文件`;
+    return `${item.name}，${item.left ? `还有 ${item.left} 个附件没搬完，先别停用` : "已经全部搬走，不再使用"}`;
+  };
+  const rows = [line("漂流瓶数据存储位置", place(home) + progress, action("搬回本地", () => askBringHome(storage)))];
+  for (const item of old.length ? old : [null]) {
+    rows.push(line("旧存储桶", note(item),
+      action("保留旧桶文件", () => askLeave(storage, item, false)),
+      action("删除旧桶文件", () => askLeave(storage, item, true), "danger-action")));
   }
   if (error) rows.push(el("p", { class: "report-box", role: "alert" }, `存储桶出错：${error}`));
   $("storage").replaceChildren(...rows);
+  $("storage").classList.remove("hidden");
 }
 
 async function refreshStorage() {
@@ -155,7 +156,9 @@ async function refreshStorage() {
   }
 }
 
-function askBringHome(home) {
+function askBringHome({ configured, home, target }) {
+  if (!home && !target) return notify(configured ? "数据已经存储在本地，不用搬" : NOT_CONFIGURED);
+  if (!target) return notify("正在搬回本地，请稍等");
   ask({
     title: home ? "把漂流瓶搬回本地？" : "不搬到存储桶了？", ok: home ? "搬回本地" : "留在本地",
     text: home ? "文字、状态和附件都会搬回来，同时关掉配置里的存储桶开关。搬的时候照样能扔能捡" : "数据继续存在本地，同时关掉配置里的存储桶开关",
@@ -166,7 +169,11 @@ function askBringHome(home) {
   });
 }
 
-function askLeave({ key, name }, remove) {
+function askLeave({ configured, home }, item, remove) {
+  if (!item) return notify(configured || home ? "没有旧存储桶，更换存储桶或搬回本地后才需要处理" : NOT_CONFIGURED);
+  if (item.purging) return notify("正在删除旧桶文件，请稍等");
+  if (item.left) return notify(`旧存储桶里还有 ${item.left} 个附件没搬完，搬完后再处理`);
+  const { key, name } = item;
   ask({
     title: remove ? "删除旧桶里的漂流瓶文件？" : "保留旧桶里的文件？", ok: remove ? "删除" : "保留", danger: remove,
     text: remove
@@ -184,7 +191,7 @@ function renderList({ items, total, page, pages }) {
   $("list-count").textContent = `${filtered ? "找到" : "共"} ${total} 个`;
   $("list").replaceChildren(...items.map(row));
   if (!items.length) {
-    const text = filtered ? "没有符合条件的漂流瓶" : state.status === "picked" ? "还没有漂流瓶被捡走" : state.status === "reported" ? "没有被举报的漂流瓶" : "海面上空空的，在群里发送「扔漂流瓶」，或者点右上角新建一个";
+    const text = filtered ? "没有符合条件的漂流瓶" : state.status === "picked" ? "还没有漂流瓶被拾取" : state.status === "reported" ? "没有被举报的漂流瓶" : "海面上空空的，在群里发送「扔漂流瓶」，或者点右上角新建一个";
     $("list").append(el("p", { class: "empty-list" }, text));
   }
   $("pager").classList.toggle("hidden", pages <= 1);
@@ -199,7 +206,7 @@ function row(bottle) {
   if (bottle.reply_count) files.push(el("span", { class: "file-tag" }, `回应 ×${bottle.reply_count}`));
   if (bottle.report_count) files.push(el("span", { class: "file-tag alert" }, `举报 ×${bottle.report_count}`));
   const fate = bottle.picked
-    ? el("span", { class: "row-fate" }, "漂了 ", el("b", {}, drifted(bottle)), "，被 ", el("b", {}, bottle.picked.name), " 捡走")
+    ? el("span", { class: "row-fate" }, "漂了 ", el("b", {}, drifted(bottle)), "，被 ", el("b", {}, bottle.picked.name), " 拾取")
     : bottle.sealed ? el("span", { class: "row-fate" }, opening(bottle)) : el("span", { class: "row-fate" }, "已经漂了 ", el("b", {}, drifted(bottle)));
   const active = batching ? checked.has(bottle.id) : bottle.id === state.selected;
   return el("button", {
@@ -218,7 +225,7 @@ function renderEmptyDetail() {
   state.detailRun += 1;
   document.body.classList.remove("detail-open");
   $("detail").className = "panel detail-panel empty-state";
-  $("detail").replaceChildren(el("h3", {}, "选择一个漂流瓶"), el("p", {}, "查看完整内容、附件，以及被谁捡走"));
+  $("detail").replaceChildren(el("h3", {}, "选择一个漂流瓶"), el("p", {}, "查看完整内容、附件，以及由谁拾取"));
 }
 
 async function open(id) {
@@ -314,7 +321,7 @@ function renderDetail(bottle, run) {
     ...(bottle.open_at ? [["定时开放", time(bottle.open_at)]] : []),
     ...(bottle.poke ? [["附加", "捡到时戳一戳"]] : []),
   ));
-  nodes.push(el("h4", {}, "捡走"));
+  nodes.push(el("h4", {}, "拾取"));
   nodes.push(bottle.picked
     ? facts(["谁捡的", person(bottle.picked, bottle.banned.picked)], ["在哪里", bottle.picked.place], ["时间", time(bottle.picked.at, true)], ["漂了多久", drifted(bottle)])
     : el("p", { class: "muted" }, bottle.sealed ? `还没到时间，${opening(bottle)}` : `还没有人捡到，已经漂了 ${drifted(bottle)}`));
@@ -424,7 +431,7 @@ function askDelete(ids) {
 function askRelease(ids) {
   ask({
     title: `把${ids.length === 1 ? " " : ""}${label(ids)}放回海里？`, ok: "放回海里",
-    text: "被谁捡走、双方的回应和举报都会清除，之后可以再次被捡到。还在漂的瓶子不受影响",
+    text: "拾取记录、双方的回应和举报都会清除，之后可以再次被拾取。漂流中的瓶子不受影响",
     run: async () => {
       const { count } = await bridge.apiPost("release", { ids });
       checked.clear();

@@ -42,17 +42,17 @@
           </button>
           <button type="button" data-status="floating">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 7c2 0 2-1.5 4-1.5S8 7 10 7s2-1.5 4-1.5S16 7 18 7s2-1.5 4-1.5M2 13c2 0 2-1.5 4-1.5S8 13 10 13s2-1.5 4-1.5 2 1.5 4 1.5 2-1.5 4-1.5M2 19c2 0 2-1.5 4-1.5S8 19 10 19s2-1.5 4-1.5 2 1.5 4 1.5 2-1.5 4-1.5" /></svg>
-            <span class="nav-label">还在漂</span>
+            <span class="nav-label">漂流中</span>
             <span class="nav-count" data-count="floating"></span>
           </button>
           <button type="button" data-status="picked">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" /><path d="M22 4 12 14.01l-3-3" /></svg>
-            <span class="nav-label">已捡走</span>
+            <span class="nav-label">已拾取</span>
             <span class="nav-count" data-count="picked"></span>
           </button>
           <button type="button" data-status="reported">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 22V4M4 4h13l-2.5 4.5L17 13H4" /></svg>
-            <span class="nav-label">被举报</span>
+            <span class="nav-label">举报处理</span>
             <span class="nav-count" data-count="reported"></span>
           </button>
           <button id="bans-open" type="button" aria-haspopup="dialog">
@@ -76,12 +76,12 @@
           </div>
         </header>
 
-        <section id="storage" class="panel storage hidden" aria-label="数据存放位置" aria-live="polite"></section>
+        <section id="storage" class="panel storage hidden" aria-label="漂流瓶数据存储位置" aria-live="polite"></section>
 
         <section class="metrics" aria-label="漂流瓶概况">
-          <div class="metric"><span>还在漂</span><strong id="metric-floating">—</strong><small id="metric-sealed">等着被捡走</small></div>
-          <div class="metric"><span>已捡走</span><strong id="metric-picked">—</strong><small id="metric-rate">—</small></div>
-          <div class="metric"><span>平均多久被捡走</span><strong id="metric-average">—</strong><small>从扔出到被捡走</small></div>
+          <div class="metric"><span>漂流中</span><strong id="metric-floating">—</strong><small id="metric-sealed">等待拾取</small></div>
+          <div class="metric"><span>已拾取</span><strong id="metric-picked">—</strong><small id="metric-rate">—</small></div>
+          <div class="metric"><span>平均拾取用时</span><strong id="metric-average">—</strong><small>从扔出到被拾取</small></div>
           <div class="metric"><span>附件占用</span><strong id="metric-size">—</strong><small id="metric-files">—</small></div>
         </section>
 
@@ -97,7 +97,7 @@
                 <select id="sort" aria-label="排序">
                   <option value="newest">最新扔出</option>
                   <option value="oldest">最早扔出</option>
-                  <option value="picked">最近被捡走</option>
+                  <option value="picked">最近拾取</option>
                   <option value="longest">漂得最久</option>
                 </select>
               </div>

@@ -159,6 +159,7 @@ class Vault:
             if key not in (self.home, self.target)
         ]
         return {
+            "configured": self._settings is not None,
             "home": self._label(self.home),
             "target": self._label(self.target),
             "switching": self.home != self.target,

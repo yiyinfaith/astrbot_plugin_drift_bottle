@@ -775,6 +775,11 @@ h3 {
   border-top: 1px solid var(--border);
 }
 
+.storage-row .attachment-info {
+  flex: 1 1 240px;
+  overflow-wrap: anywhere;
+}
+
 .storage-row .attachment-info strong {
   white-space: normal;
   overflow-wrap: anywhere;
